@@ -1,0 +1,26 @@
+[package]
+name = "sparky-monitor"
+version = "0.1.0"
+edition = "2024"
+description = "A small desktop system monitor showing CPU, RAM, and temperature"
+license = "MIT"
+repository = "https://github.com/Triqstr/sparky-monitor"
+
+[dependencies]
+gtk4 = "0.10"
+gdk4-x11 = "0.10"
+sysinfo = "0.37"
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+x11rb = "0.13"
+
+[package.metadata.deb]
+maintainer = "John <john@example.com>"
+copyright = "2026, John"
+section = "utils"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/sparky-monitor", "usr/bin/", "755"],
+    ["data/sparky-monitor.desktop", "usr/share/applications/", "644"],
+    ["data/sparky-monitor.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+]

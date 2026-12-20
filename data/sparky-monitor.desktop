@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Sparky Monitor
+Comment=A small desktop system monitor showing CPU, RAM, and temperature
+Exec=sparky-monitor
+Icon=sparky-monitor
+Terminal=false
+Categories=System;Monitor;
