@@ -1199,6 +1199,31 @@ fn is_critical_process(name: &str) -> bool {
         "rtkit-daemon",
         "upowerd",
         "udisksd",
+        // XFCE. Linux cuts process names to 15 characters, so some are short.
+        "xfce4-session",
+        "xfce4-panel",
+        "xfce4-notifyd",
+        "xfce4-power-man",
+        "xfce4-screensav",
+        "xfwm4",
+        "xfdesktop",
+        "xfsettingsd",
+        "xfconfd",
+        "wrapper-2.0",
+        // Cinnamon, MATE, LXQt and LXDE.
+        "cinnamon",
+        "muffin",
+        "marco",
+        "mate-panel",
+        "mate-settings-d",
+        "lxqt-panel",
+        "lxpanel",
+        // Other window managers.
+        "openbox",
+        "i3",
+        "dwm",
+        "niri",
+        "ksmserver",
     ];
 
     const PREFIXES: &[&str] = &[
@@ -1212,6 +1237,13 @@ fn is_critical_process(name: &str) -> bool {
         "kcompactd",
         "watchdog",
         "systemd-",
+        "gnome-session",
+        "cinnamon-sessio",
+        "mate-session",
+        "lxqt-session",
+        "lxsession",
+        // XFCE panel plugins, such as panel-8-systray.
+        "panel-",
     ];
 
     BLOCKED.iter().any(|b| name == *b) || PREFIXES.iter().any(|p| name.starts_with(p))
@@ -1629,4 +1661,35 @@ fn rgba_to_hex(rgba: &RGBA) -> String {
         (rgba.green() * 255.0).round() as u8,
         (rgba.blue() * 255.0).round() as u8,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_critical_process;
+
+    #[test]
+    fn desktop_programs_are_protected() {
+        for name in [
+            "xfce4-session",
+            "xfce4-panel",
+            "xfce4-power-man",
+            "xfwm4",
+            "xfdesktop",
+            "xfsettingsd",
+            "panel-8-systray",
+            "gnome-session-b",
+            "cinnamon-sessio",
+            "mate-session",
+            "Xorg",
+        ] {
+            assert!(is_critical_process(name), "{name} should be Don't Kill");
+        }
+    }
+
+    #[test]
+    fn ordinary_apps_can_be_closed() {
+        for name in ["firefox", "vidcut", "xfce4-taskmanag", "mousepad", "Thunar"] {
+            assert!(!is_critical_process(name), "{name} should be closable");
+        }
+    }
 }
