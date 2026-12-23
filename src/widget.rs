@@ -20,7 +20,8 @@ use tray_icon::{
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask,
+    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, MapState,
+    StackMode,
 };
 
 use crate::monitor::{refresh_interval, Monitor};
@@ -41,7 +42,7 @@ const HELP_TEXT: &str = concat!(
     "• Minimize hides it to the tray without losing its position; showing it again puts it back where it was.\n",
     "\n",
     "TRAY ICON\n",
-    "• Left-click the tray icon to show or hide the widget.\n",
+    "• Left-click the tray icon to show or hide the widget. If another window covers it, the click brings it to the front.\n",
     "• Right-click the tray icon for Show / Hide, Settings, Help, About, and Quit.\n",
     "\n",
     "RIGHT-CLICK MENU ON THE WIDGET\n",
@@ -275,10 +276,20 @@ pub fn create_widget(app: &Application) {
 fn apply_always_on_top(state: &AppState) {
     let state = state.clone();
     let mut tries_left = 20;
+    let mut asked = false;
     glib::timeout_add_local(Duration::from_millis(100), move || {
         let wanted = state.settings.borrow().always_on_top;
         tries_left -= 1;
-        if request_always_on_top(&state.window, wanted) || tries_left == 0 {
+        let done = request_always_on_top(&state.window, wanted);
+        if done && asked && !wanted {
+            // XFCE leaves the window above the others when this is turned
+            // off. Raising it makes XFCE put it back in the normal order.
+            if let Some(xid) = window_xid(&state.window) {
+                let _ = raise_window(xid);
+            }
+        }
+        asked = !done;
+        if done || tries_left == 0 {
             glib::ControlFlow::Break
         } else {
             glib::ControlFlow::Continue
@@ -296,6 +307,106 @@ fn request_always_on_top(window: &ApplicationWindow, on_top: bool) -> bool {
         return true;
     };
     ask_window_manager(x11_surface.xid() as u32, on_top).unwrap_or(false)
+}
+
+/// The widget's X11 window number, or None on Wayland.
+fn window_xid(window: &ApplicationWindow) -> Option<u32> {
+    let surface = window.surface()?.downcast::<X11Surface>().ok()?;
+    Some(surface.xid() as u32)
+}
+
+fn raise_window(xid: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let (conn, _) = x11rb::connect(None)?;
+    conn.configure_window(
+        xid,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    )?;
+    conn.get_input_focus()?.reply()?;
+    Ok(())
+}
+
+/// Brings the window to the front, the way a taskbar does. (GTK's own
+/// request can be refused, because a tray click isn't a click on the window.)
+fn activate_window(xid: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let (conn, screen_num) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen_num].root;
+    let atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?.atom;
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ClientMessageEvent::new(32, xid, atom, [2, 0, 0, 0, 0]),
+    )?;
+    conn.get_input_focus()?.reply()?;
+    Ok(())
+}
+
+/// Whether you can see the whole widget: it isn't minimized, and no other
+/// window covers any of it.
+fn is_in_plain_view(xid: u32) -> Result<bool, Box<dyn std::error::Error>> {
+    let (conn, screen_num) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen_num].root;
+    let atom = |name: &[u8]| -> Result<u32, Box<dyn std::error::Error>> {
+        Ok(conn.intern_atom(false, name)?.reply()?.atom)
+    };
+    let state = atom(b"_NET_WM_STATE")?;
+    let hidden = atom(b"_NET_WM_STATE_HIDDEN")?;
+    let above = atom(b"_NET_WM_STATE_ABOVE")?;
+    let window_type = atom(b"_NET_WM_WINDOW_TYPE")?;
+    let dock = atom(b"_NET_WM_WINDOW_TYPE_DOCK")?;
+    let stacking = atom(b"_NET_CLIENT_LIST_STACKING")?;
+
+    let list = |window: u32, property: u32| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let reply = conn
+            .get_property(false, window, property, AtomEnum::ANY, 0, 4096)?
+            .reply()?;
+        Ok(reply.value32().map(|v| v.collect()).unwrap_or_default())
+    };
+    let viewable = |window: u32| -> Result<bool, Box<dyn std::error::Error>> {
+        let attributes = conn.get_window_attributes(window)?.reply()?;
+        Ok(attributes.map_state == MapState::VIEWABLE)
+    };
+    // Left, top, right and bottom edges on the screen.
+    let edges = |window: u32| -> Result<[i32; 4], Box<dyn std::error::Error>> {
+        let size = conn.get_geometry(window)?.reply()?;
+        let at = conn.translate_coordinates(window, root, 0, 0)?.reply()?;
+        let (x, y) = (i32::from(at.dst_x), i32::from(at.dst_y));
+        Ok([x, y, x + i32::from(size.width), y + i32::from(size.height)])
+    };
+
+    let own_state = list(xid, state)?;
+    if own_state.contains(&hidden) || !viewable(xid)? {
+        return Ok(false);
+    }
+    if own_state.contains(&above) {
+        return Ok(true);
+    }
+
+    let own = edges(xid)?;
+    let order = list(root, stacking)?;
+    let Some(position) = order.iter().position(|&w| w == xid) else {
+        return Ok(true);
+    };
+    for &other in &order[position + 1..] {
+        // A window can close while we look, so skip any that can't be read.
+        // Panels, always-on-top windows and the widget's own Settings and
+        // About windows stay in front whatever we do, so they don't count.
+        let covers = || -> Result<bool, Box<dyn std::error::Error>> {
+            if !viewable(other)?
+                || list(other, state)?.contains(&above)
+                || list(other, window_type)?.contains(&dock)
+                || list(other, AtomEnum::WM_TRANSIENT_FOR.into())?.contains(&xid)
+            {
+                return Ok(false);
+            }
+            let o = edges(other)?;
+            Ok(own[0] < o[2] && o[0] < own[2] && own[1] < o[3] && o[1] < own[3])
+        };
+        if covers().unwrap_or(false) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn ask_window_manager(xid: u32, on_top: bool) -> Result<bool, Box<dyn std::error::Error>> {
@@ -433,6 +544,9 @@ fn hide_window(state: &AppState) {
 
 fn show_window(state: &AppState) {
     state.window.present();
+    if let Some(xid) = window_xid(&state.window) {
+        let _ = activate_window(xid);
+    }
     state.shown.set(true);
 
     if state.settings.borrow().always_on_top {
@@ -440,8 +554,13 @@ fn show_window(state: &AppState) {
     }
 }
 
+/// Hides the widget if you can see it. Otherwise brings it to the front, even
+/// if it was only covered by another window.
 fn toggle_window(state: &AppState) {
-    if state.shown.get() {
+    let in_view = window_xid(&state.window)
+        .and_then(|xid| is_in_plain_view(xid).ok())
+        .unwrap_or_else(|| state.shown.get());
+    if in_view {
         hide_window(state);
     } else {
         show_window(state);
