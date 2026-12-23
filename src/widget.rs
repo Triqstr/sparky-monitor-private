@@ -29,6 +29,8 @@ use crate::sensors;
 use crate::settings::Settings;
 
 
+const DONATE_URL: &str = "https://ko-fi.com/futureflow";
+
 const HELP_TEXT: &str = concat!(
     "Sparky Monitor — Help & Feature Guide\n",
     "\n",
@@ -43,7 +45,7 @@ const HELP_TEXT: &str = concat!(
     "\n",
     "TRAY ICON\n",
     "• Left-click the tray icon to show or hide the widget. If another window covers it, the click brings it to the front.\n",
-    "• Right-click the tray icon for Show / Hide, Settings, Help, About, and Quit.\n",
+    "• Right-click the tray icon for Show / Hide, Settings, Help, About, Donate, and Quit.\n",
     "\n",
     "RIGHT-CLICK MENU ON THE WIDGET\n",
     "• Minimize — hides the widget (keeps its position in memory).\n",
@@ -52,6 +54,7 @@ const HELP_TEXT: &str = concat!(
     "• Settings — opens the color settings window.\n",
     "• Help — opens this help window.\n",
     "• About — shows version and description.\n",
+    "• Donate — opens the Ko-fi page in your web browser.\n",
     "• Quit — closes Sparky Monitor.\n",
     "\n",
     "PROCESSES WINDOW\n",
@@ -230,6 +233,7 @@ pub fn create_widget(app: &Application) {
             ("Settings", "settings"),
             ("Help", "help"),
             ("About", "about"),
+            ("♥ Donate", "donate"),
             ("Quit", "quit"),
         ] {
             let button = gtk4::Button::with_label(label);
@@ -245,6 +249,7 @@ pub fn create_widget(app: &Application) {
                     "settings" => open_settings(&state_for_button),
                     "help" => show_help(&state_for_button),
                     "about" => show_about(&state_for_button.window),
+                    "donate" => open_donate_page(),
                     "quit" => {
                         if let Some(app) = state_for_button.window.application() {
                             app.quit();
@@ -1647,6 +1652,7 @@ fn setup_tray(state: AppState) {
     let _ = menu.append(&MenuItem::with_id("settings", "Settings", true, None));
     let _ = menu.append(&MenuItem::with_id("help", "Help", true, None));
     let _ = menu.append(&MenuItem::with_id("about", "About", true, None));
+    let _ = menu.append(&MenuItem::with_id("donate", "♥ Donate", true, None));
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id("quit", "Quit", true, None));
 
@@ -1674,6 +1680,7 @@ fn setup_tray(state: AppState) {
                 "settings" => open_settings(&state),
                 "help" => show_help(&state),
                 "about" => show_about(&state.window),
+                "donate" => open_donate_page(),
                 "quit" => {
                     if let Some(app) = state.window.application() {
                         app.quit();
@@ -1765,6 +1772,16 @@ fn show_help(state: &AppState) {
     scrolled.set_child(Some(&label));
     win.set_child(Some(&scrolled));
     win.present();
+}
+
+/// Opens the Ko-fi page in the default web browser.
+fn open_donate_page() {
+    if let Err(e) = gtk4::gio::AppInfo::launch_default_for_uri(
+        DONATE_URL,
+        None::<&gtk4::gio::AppLaunchContext>,
+    ) {
+        eprintln!("Could not open a web browser ({e}). The donate page is {DONATE_URL}");
+    }
 }
 
 fn show_about(window: &ApplicationWindow) {

@@ -37,6 +37,10 @@ Goals before 1.0:
 
 **Report bugs:** open an issue at https://github.com/Triqstr/sparky-monitor/issues. Give the version (right-click, then About), your desktop (such as XFCE), what you did and what happened.
 
+## Support Sparky Monitor
+
+Sparky Monitor is free. If it is useful to you, you can support it on [Ko-fi](https://ko-fi.com/futureflow). You can also right-click the monitor and choose **♥ Donate**.
+
 ## How this was made
 
 I am not a programmer by background. The code was written with the help of AI assistants: Claude (by Anthropic), and possibly DeepSeek for the first version. I direct the design and test the app. Bug reports and code reviews are welcome.
