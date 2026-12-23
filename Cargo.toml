@@ -1,6 +1,6 @@
 [package]
 name = "sparky-monitor"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "A small desktop system monitor showing CPU, RAM, and temperature"
 license = "MIT"
