@@ -1,4 +1,2 @@
-cat > .gitignore <<'EOF'
 /target
 Cargo.lock
-EOF
