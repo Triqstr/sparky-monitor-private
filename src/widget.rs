@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::process::Command;
 use std::rc::Rc;
@@ -11,7 +11,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     AboutDialog, Align, Application, ApplicationWindow, Box as GtkBox, CheckButton, ColorButton,
-    CssProvider, EventControllerKey, Expander, GestureClick, Label, ListBox, ListBoxRow,
+    CssProvider, EventControllerKey, EventControllerMotion, Expander, GestureClick, Label, ListBox, ListBoxRow,
     Orientation, PolicyType, ScrolledWindow, SelectionMode, SpinButton, Window,
 };
 use tray_icon::{
@@ -20,15 +20,13 @@ use tray_icon::{
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, PropMode,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask,
 };
-use x11rb::wrapper::ConnectionExt as _;
 
 use crate::monitor::{refresh_interval, Monitor};
 use crate::sensors;
 use crate::settings::Settings;
 
-const MAX_PROCESS_ROWS: usize = 20;
 
 const HELP_TEXT: &str = concat!(
     "Sparky Monitor — Help & Feature Guide\n",
@@ -57,7 +55,8 @@ const HELP_TEXT: &str = concat!(
     "\n",
     "PROCESSES WINDOW\n",
     "• Opens maximized as a standard window with minimize, maximize, and restore controls.\n",
-    "• Shows the 20 processes using the most memory, highest first, and updates every 2 seconds.\n",
+    "• Shows every running program and background service, highest memory use first, and updates every 2 seconds. Parts of the Linux kernel itself are left out.\n",
+    "• While the mouse pointer is over the list, the rows stay in place so nothing moves under your click. Move the pointer away to sort the list again.\n",
     "• The Help expander explains how to read the window; click it to collapse or expand.\n",
     "• Columns: Process, Memory (RAM), Status, Action.\n",
     "• Each process row shows a plain-English description, PID, and owner under its name.\n",
@@ -270,82 +269,71 @@ pub fn create_widget(app: &Application) {
     window.present();
 }
 
+/// Asks the window manager to keep the widget above other windows (or stop).
+/// It ignores the request until it has taken charge of the window, which can
+/// be a moment after the window appears, so this checks and asks again.
 fn apply_always_on_top(state: &AppState) {
-    let on_top = state.settings.borrow().always_on_top;
-    set_always_on_top(&state.window, on_top);
+    let state = state.clone();
+    let mut tries_left = 20;
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let wanted = state.settings.borrow().always_on_top;
+        tries_left -= 1;
+        if request_always_on_top(&state.window, wanted) || tries_left == 0 {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
 }
 
-fn set_always_on_top(window: &ApplicationWindow, on_top: bool) {
+/// Returns true when there is nothing more to do: the window manager already
+/// shows the wanted state, or this isn't X11. Otherwise sends the request.
+fn request_always_on_top(window: &ApplicationWindow, on_top: bool) -> bool {
     let Some(surface) = window.surface() else {
-        return;
+        return false;
     };
     let Ok(x11_surface) = surface.downcast::<X11Surface>() else {
-        // Not running on X11 (e.g. native Wayland) — silently do nothing.
-        return;
+        return true;
     };
-    let xid = x11_surface.xid() as u32;
+    ask_window_manager(x11_surface.xid() as u32, on_top).unwrap_or(false)
+}
 
-    let Ok((conn, screen_num)) = x11rb::connect(None) else {
-        return;
-    };
+fn ask_window_manager(xid: u32, on_top: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    let (conn, screen_num) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen_num].root;
-
-    let state_atom = conn
-        .intern_atom(false, b"_NET_WM_STATE")
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .map(|r| r.atom)
-        .unwrap_or(0);
+    let state_atom = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
     let above_atom = conn
-        .intern_atom(false, b"_NET_WM_STATE_ABOVE")
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .map(|r| r.atom)
-        .unwrap_or(0);
+        .intern_atom(false, b"_NET_WM_STATE_ABOVE")?
+        .reply()?
+        .atom;
 
-    if state_atom == 0 || above_atom == 0 {
-        return;
+    let reply = conn
+        .get_property(false, xid, state_atom, AtomEnum::ATOM, 0, 1024)?
+        .reply()?;
+    let is_above = reply
+        .value32()
+        .is_some_and(|mut atoms| atoms.any(|a| a == above_atom));
+    if is_above == on_top {
+        return Ok(true);
     }
 
-    let mut current: Vec<u32> = Vec::new();
-    if let Ok(cookie) = conn.get_property(false, xid, state_atom, AtomEnum::ATOM, 0, 1024) {
-        if let Ok(reply) = cookie.reply() {
-            if let Some(iter) = reply.value32() {
-                current = iter.collect();
-            }
-        }
-    }
-
-    let mut new_atoms: Vec<u32> = current.into_iter().filter(|&a| a != above_atom).collect();
-    if on_top {
-        new_atoms.push(above_atom);
-    }
-
-    let _ = conn.change_property32(
-        PropMode::REPLACE,
+    // Only the window manager may change _NET_WM_STATE on a window that is
+    // showing. Writing it directly makes some of them ignore the request.
+    let event = ClientMessageEvent::new(
+        32,
         xid,
         state_atom,
-        AtomEnum::ATOM,
-        &new_atoms,
+        [u32::from(on_top), above_atom, 0, 1, 0],
     );
-
-    let action: u32 = if on_top { 1 } else { 0 };
-    let event = ClientMessageEvent {
-        response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
-        format: 32,
-        sequence: 0,
-        window: xid,
-        type_: state_atom,
-        data: [action, above_atom, 0, 1, 0].into(),
-    };
-
-    let _ = conn.send_event(
+    conn.send_event(
         false,
         root,
         EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
         event,
-    );
-    let _ = conn.flush();
+    )?;
+    // Wait until the X server has the request before closing the connection.
+    conn.get_input_focus()?.reply()?;
+    Ok(false)
 }
 
 fn attach_font_shortcuts<W: IsA<gtk4::Widget>>(widget: &W, state: &AppState) {
@@ -448,10 +436,7 @@ fn show_window(state: &AppState) {
     state.shown.set(true);
 
     if state.settings.borrow().always_on_top {
-        let state = state.clone();
-        glib::timeout_add_local_once(Duration::from_millis(50), move || {
-            apply_always_on_top(&state);
-        });
+        apply_always_on_top(state);
     }
 }
 
@@ -527,7 +512,7 @@ fn open_processes(state: &AppState) {
     let intro = Label::new(Some(
         "What is this window?\n\
          Every app and background service on your computer is a \"process\". \
-         This list shows the 20 processes using the most memory right now, sorted from highest to lowest.\n\
+         This list shows all of them, with the ones using the most memory first. The rows stay in place while your mouse pointer is over the list.\n\
          Each row includes a plain-English description, PID, and owner under the process name. \
          Browser sub-processes show their role in parentheses, e.g. chrome (renderer) or firefox (content #42), \
          with a reminder to check your browser's own task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before closing them. \
@@ -617,7 +602,9 @@ fn open_processes(state: &AppState) {
     let list = ListBox::new();
     list.set_selection_mode(SelectionMode::None);
 
-    let rows = Rc::new(build_process_rows(&list, &status));
+    let rows: Rc<RefCell<Vec<ProcessRow>>> = Rc::new(RefCell::new(Vec::new()));
+    let pointer = EventControllerMotion::new();
+    list.add_controller(pointer.clone());
 
     let scrolled = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
@@ -632,7 +619,7 @@ fn open_processes(state: &AppState) {
 
     win.set_child(Some(&outer));
 
-    update_process_rows(rows.as_slice(), &summary);
+    update_process_rows(&list, &status, &mut rows.borrow_mut(), &summary, false);
 
     let alive = Rc::new(Cell::new(true));
     let rows_for_timer = Rc::clone(&rows);
@@ -643,7 +630,13 @@ fn open_processes(state: &AppState) {
         if !alive_for_timer.get() {
             return glib::ControlFlow::Break;
         }
-        update_process_rows(rows_for_timer.as_slice(), &summary_for_timer);
+        update_process_rows(
+            &list,
+            &status,
+            &mut rows_for_timer.borrow_mut(),
+            &summary_for_timer,
+            pointer.contains_pointer(),
+        );
         glib::ControlFlow::Continue
     });
 
@@ -659,249 +652,274 @@ fn open_processes(state: &AppState) {
     win.present();
 }
 
-fn build_process_rows(list: &ListBox, status: &Label) -> Vec<ProcessRow> {
-    let mut rows = Vec::with_capacity(MAX_PROCESS_ROWS);
+fn build_process_row(list: &ListBox, status: &Label) -> ProcessRow {
+    let row = ListBoxRow::new();
+    let hbox = GtkBox::new(Orientation::Horizontal, 12);
+    hbox.set_margin_top(6);
+    hbox.set_margin_bottom(6);
+    hbox.set_margin_start(10);
+    hbox.set_margin_end(10);
 
-    for _ in 0..MAX_PROCESS_ROWS {
-        let row = ListBoxRow::new();
-        let hbox = GtkBox::new(Orientation::Horizontal, 12);
-        hbox.set_margin_top(6);
-        hbox.set_margin_bottom(6);
-        hbox.set_margin_start(10);
-        hbox.set_margin_end(10);
+    let name_label = Label::new(None);
+    name_label.set_halign(Align::Start);
+    name_label.set_xalign(0.0);
+    name_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-        let name_label = Label::new(None);
-        name_label.set_halign(Align::Start);
-        name_label.set_xalign(0.0);
-        name_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let desc_label = Label::new(None);
+    desc_label.set_halign(Align::Start);
+    desc_label.set_xalign(0.0);
+    desc_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    desc_label.add_css_class("proc-desc");
 
-        let desc_label = Label::new(None);
-        desc_label.set_halign(Align::Start);
-        desc_label.set_xalign(0.0);
-        desc_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        desc_label.add_css_class("proc-desc");
+    let name_box = GtkBox::new(Orientation::Vertical, 2);
+    name_box.set_hexpand(true);
+    name_box.append(&name_label);
+    name_box.append(&desc_label);
 
-        let name_box = GtkBox::new(Orientation::Vertical, 2);
-        name_box.set_hexpand(true);
-        name_box.append(&name_label);
-        name_box.append(&desc_label);
+    let mem_label = Label::new(None);
+    mem_label.set_width_chars(11);
+    mem_label.set_halign(Align::End);
+    mem_label.set_xalign(1.0);
 
-        let mem_label = Label::new(None);
-        mem_label.set_width_chars(11);
-        mem_label.set_halign(Align::End);
-        mem_label.set_xalign(1.0);
+    let state_col = Label::new(None);
+    state_col.set_width_chars(16);
+    state_col.set_halign(Align::Start);
+    state_col.set_xalign(0.0);
 
-        let state_col = Label::new(None);
-        state_col.set_width_chars(16);
-        state_col.set_halign(Align::Start);
-        state_col.set_xalign(0.0);
+    let button = gtk4::Button::with_label("Don't Kill");
+    button.set_size_request(130, -1);
+    button.set_halign(Align::End);
+    button.set_valign(Align::Center);
+    button.set_sensitive(false);
 
-        let button = gtk4::Button::with_label("Don't Kill");
-        button.set_size_request(130, -1);
-        button.set_halign(Align::End);
-        button.set_valign(Align::Center);
-        button.set_sensitive(false);
+    let data = Rc::new(RefCell::new(RowData {
+        pid: None,
+        name: String::new(),
+        safe: false,
+        terminating: false,
+    }));
 
-        let data = Rc::new(RefCell::new(RowData {
-            pid: None,
-            name: String::new(),
-            safe: false,
-            terminating: false,
-        }));
+    {
+        let data_for_click = Rc::clone(&data);
+        let status_for_click = status.clone();
+        let weak_button = button.downgrade();
 
-        {
-            let data_for_click = Rc::clone(&data);
-            let status_for_click = status.clone();
-            let weak_button = button.downgrade();
-
-            button.connect_clicked(move |_| {
-                let (pid, name) = {
-                    let mut d = data_for_click.borrow_mut();
-                    if !d.safe || d.terminating {
-                        return;
-                    }
-                    let Some(pid) = d.pid else {
-                        return;
-                    };
-                    d.terminating = true;
-                    (pid, d.name.clone())
+        button.connect_clicked(move |_| {
+            let (pid, name) = {
+                let mut d = data_for_click.borrow_mut();
+                if !d.safe || d.terminating {
+                    return;
+                }
+                let Some(pid) = d.pid else {
+                    return;
                 };
+                d.terminating = true;
+                (pid, d.name.clone())
+            };
 
-                if let Some(btn) = weak_button.upgrade() {
-                    btn.set_label("Terminating…");
-                    btn.set_sensitive(false);
+            if let Some(btn) = weak_button.upgrade() {
+                btn.set_label("Terminating…");
+                btn.set_sensitive(false);
+            }
+
+            let result = Command::new("kill")
+                .arg("-TERM")
+                .arg(pid.to_string())
+                .status();
+
+            match result {
+                Ok(exit_status) if exit_status.success() => {
+                    status_for_click.set_text(&format!(
+                        "Asked {name} (PID {pid}) to close. It should exit shortly. If it doesn't, it may be ignoring the request."
+                    ));
                 }
+                Ok(exit_status) => {
+                    let code = exit_status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    status_for_click.set_text(&format!(
+                        "Could not stop {name} (PID {pid}): kill exited with code {code}."
+                    ));
 
-                let result = Command::new("kill")
-                    .arg("-TERM")
-                    .arg(pid.to_string())
-                    .status();
+                    let safe = {
+                        let mut d = data_for_click.borrow_mut();
+                        d.terminating = false;
+                        d.safe
+                    };
 
-                match result {
-                    Ok(exit_status) if exit_status.success() => {
-                        status_for_click.set_text(&format!(
-                            "Asked {name} (PID {pid}) to close. It should exit shortly. If it doesn't, it may be ignoring the request."
-                        ));
-                    }
-                    Ok(exit_status) => {
-                        let code = exit_status
-                            .code()
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "unknown".to_string());
-                        status_for_click.set_text(&format!(
-                            "Could not stop {name} (PID {pid}): kill exited with code {code}."
-                        ));
-
-                        let safe = {
-                            let mut d = data_for_click.borrow_mut();
-                            d.terminating = false;
-                            d.safe
-                        };
-
-                        if let Some(btn) = weak_button.upgrade() {
-                            btn.set_label(if safe { "Safe To Kill" } else { "Don't Kill" });
-                            btn.set_sensitive(safe);
-                        }
-                    }
-                    Err(err) => {
-                        status_for_click.set_text(&format!(
-                            "Could not stop {name} (PID {pid}): {err}."
-                        ));
-
-                        let safe = {
-                            let mut d = data_for_click.borrow_mut();
-                            d.terminating = false;
-                            d.safe
-                        };
-
-                        if let Some(btn) = weak_button.upgrade() {
-                            btn.set_label(if safe { "Safe To Kill" } else { "Don't Kill" });
-                            btn.set_sensitive(safe);
-                        }
+                    if let Some(btn) = weak_button.upgrade() {
+                        btn.set_label(if safe { "Safe To Kill" } else { "Don't Kill" });
+                        btn.set_sensitive(safe);
                     }
                 }
-            });
-        }
+                Err(err) => {
+                    status_for_click.set_text(&format!(
+                        "Could not stop {name} (PID {pid}): {err}."
+                    ));
 
-        hbox.append(&name_box);
-        hbox.append(&mem_label);
-        hbox.append(&state_col);
-        hbox.append(&button);
-        row.set_child(Some(&hbox));
+                    let safe = {
+                        let mut d = data_for_click.borrow_mut();
+                        d.terminating = false;
+                        d.safe
+                    };
 
-        list.append(&row);
-        rows.push(ProcessRow {
-            row,
-            name: name_label,
-            desc: desc_label,
-            mem: mem_label,
-            state: state_col,
-            button,
-            data,
+                    if let Some(btn) = weak_button.upgrade() {
+                        btn.set_label(if safe { "Safe To Kill" } else { "Don't Kill" });
+                        btn.set_sensitive(safe);
+                    }
+                }
+            }
         });
     }
 
-    rows
+    hbox.append(&name_box);
+    hbox.append(&mem_label);
+    hbox.append(&state_col);
+    hbox.append(&button);
+    row.set_child(Some(&hbox));
+
+    list.append(&row);
+    ProcessRow {
+        row,
+        name: name_label,
+        desc: desc_label,
+        mem: mem_label,
+        state: state_col,
+        button,
+        data,
+    }
 }
 
-fn update_process_rows(rows: &[ProcessRow], summary: &Label) {
-    let summary_text = match read_memory_summary() {
-        Some(text) => format!(
-            "{text}\nShowing the {MAX_PROCESS_ROWS} processes using the most memory. Updates every 2 seconds."
-        ),
-        None => format!(
-            "Showing the {MAX_PROCESS_ROWS} processes using the most memory. Updates every 2 seconds."
-        ),
-    };
-    summary.set_text(&summary_text);
+fn update_process_rows(
+    list: &ListBox,
+    status: &Label,
+    rows: &mut Vec<ProcessRow>,
+    summary: &Label,
+    keep_order: bool,
+) {
+    let mut procs = read_processes();
+    let count = format!(
+        "Showing {} processes, highest memory use first. Updates every 2 seconds.",
+        procs.len()
+    );
+    summary.set_text(&match read_memory_summary() {
+        Some(text) => format!("{text}\n{count}"),
+        None => count,
+    });
 
-    let procs = read_processes(MAX_PROCESS_ROWS);
-
-    for (i, pr) in rows.iter().enumerate() {
-        if let Some(p) = procs.get(i) {
-            pr.row.set_visible(true);
-
-            let display_name = match &p.process_type {
-                Some(t) => format!("{} ({})", p.name, t),
-                None => p.name.clone(),
-            };
-            pr.name.set_text(&display_name);
-            pr.desc.set_text(&format!(
-                "{} · PID {} · {}",
-                p.description, p.pid, p.owner
-            ));
-
-            let mem_text = format_kb(p.rss_kb);
-            pr.mem.set_text(&mem_text);
-
-            let (status_short, status_expl) = state_label(p.state);
-            pr.state.set_text(status_short);
-
-            let terminating = {
-                let mut d = pr.data.borrow_mut();
-                if d.pid != Some(p.pid) {
-                    d.terminating = false;
+    if keep_order {
+        // Each program keeps its row; new ones wait until the pointer leaves.
+        let shown: Vec<Option<u32>> = rows.iter().map(|r| r.data.borrow().pid).collect();
+        let mut by_pid: HashMap<u32, ProcessInfo> = procs.drain(..).map(|p| (p.pid, p)).collect();
+        for (row, pid) in rows.iter().zip(shown) {
+            let Some(pid) = pid else { continue };
+            match by_pid.remove(&pid) {
+                Some(p) => show_process(row, &p),
+                None => {
+                    row.data.borrow_mut().safe = false;
+                    row.state.set_text("Closed");
+                    row.button.set_label("Closed");
+                    row.button.set_sensitive(false);
                 }
-                d.pid = Some(p.pid);
-                d.name = display_name.clone();
-                d.safe = p.safe_to_kill;
-                d.terminating
-            };
-
-            if terminating {
-                pr.button.set_label("Terminating…");
-                pr.button.set_sensitive(false);
-            } else if p.safe_to_kill {
-                pr.button.set_label("Safe To Kill");
-                pr.button.set_sensitive(true);
-            } else {
-                pr.button.set_label("Don't Kill");
-                pr.button.set_sensitive(false);
             }
+        }
+        return;
+    }
 
-            let (type_line, browser_warning) = match &p.process_type {
-                Some(t) => (
-                    format!("Type: {t} (browser sub-process)\n"),
-                    "\nWarning: Linux does not expose which tab belongs to this process. Check your browser's task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before killing it.\n",
-                ),
-                None => (String::new(), ""),
-            };
-            let cmd_line = match &p.cmd_hint {
-                Some(c) => format!("Command: {c}\n"),
-                None => String::new(),
-            };
-
-            pr.row.set_tooltip_text(Some(&format!(
-                "Program: {} (Process ID {})\n\
-                 Description: {}\n\
-                 Owner: {}\n\
-                 {}{}Memory used: {}\n\
-                 What it is doing: {} — {}.{}\n\n\
-                 A process is simply a running program or background service. \
-                 It uses its own space in memory (RAM) so it doesn't interfere with other programs.",
-                p.name,
-                p.pid,
-                p.description,
-                p.owner,
-                type_line,
-                cmd_line,
-                mem_text,
-                status_short,
-                status_expl,
-                browser_warning
-            )));
-        } else {
-            {
-                let mut d = pr.data.borrow_mut();
+    while rows.len() < procs.len() {
+        rows.push(build_process_row(list, status));
+    }
+    for (i, row) in rows.iter().enumerate() {
+        match procs.get(i) {
+            Some(p) => {
+                show_process(row, p);
+                row.row.set_visible(true);
+            }
+            None => {
+                let mut d = row.data.borrow_mut();
                 d.pid = None;
+                d.safe = false;
                 d.terminating = false;
+                row.row.set_visible(false);
             }
-            pr.row.set_visible(false);
         }
     }
 }
 
-fn read_processes(limit: usize) -> Vec<ProcessInfo> {
+fn show_process(pr: &ProcessRow, p: &ProcessInfo) {
+    let display_name = match &p.process_type {
+        Some(t) => format!("{} ({})", p.name, t),
+        None => p.name.clone(),
+    };
+    pr.name.set_text(&display_name);
+    pr.desc.set_text(&format!(
+        "{} · PID {} · {}",
+        p.description, p.pid, p.owner
+    ));
+
+    let mem_text = format_kb(p.rss_kb);
+    pr.mem.set_text(&mem_text);
+
+    let (status_short, status_expl) = state_label(p.state);
+    pr.state.set_text(status_short);
+
+    let terminating = {
+        let mut d = pr.data.borrow_mut();
+        if d.pid != Some(p.pid) {
+            d.terminating = false;
+        }
+        d.pid = Some(p.pid);
+        d.name = display_name.clone();
+        d.safe = p.safe_to_kill;
+        d.terminating
+    };
+
+    if terminating {
+        pr.button.set_label("Terminating…");
+        pr.button.set_sensitive(false);
+    } else if p.safe_to_kill {
+        pr.button.set_label("Safe To Kill");
+        pr.button.set_sensitive(true);
+    } else {
+        pr.button.set_label("Don't Kill");
+        pr.button.set_sensitive(false);
+    }
+
+    let (type_line, browser_warning) = match &p.process_type {
+        Some(t) => (
+            format!("Type: {t} (browser sub-process)\n"),
+            "\nWarning: Linux does not expose which tab belongs to this process. Check your browser's task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before killing it.\n",
+        ),
+        None => (String::new(), ""),
+    };
+    let cmd_line = match &p.cmd_hint {
+        Some(c) => format!("Command: {c}\n"),
+        None => String::new(),
+    };
+
+    pr.row.set_tooltip_text(Some(&format!(
+        "Program: {} (Process ID {})\n\
+         Description: {}\n\
+         Owner: {}\n\
+         {}{}Memory used: {}\n\
+         What it is doing: {} — {}.{}\n\n\
+         A process is simply a running program or background service. \
+         It uses its own space in memory (RAM) so it doesn't interfere with other programs.",
+        p.name,
+        p.pid,
+        p.description,
+        p.owner,
+        type_line,
+        cmd_line,
+        mem_text,
+        status_short,
+        status_expl,
+        browser_warning
+    )));
+}
+
+fn read_processes() -> Vec<ProcessInfo> {
     let self_pid = std::process::id();
     let own_uid = read_proc_status(self_pid).1;
     let ancestors = ancestor_pids(self_pid);
@@ -934,7 +952,9 @@ fn read_processes(limit: usize) -> Vec<ProcessInfo> {
 
             let (rss_kb, uid) = read_proc_status(pid);
 
-            if rss_kb == 0 && state == 'I' {
+            // Parts of the kernel use no memory of their own and can't be closed.
+            // Zombies use none either, but are worth showing.
+            if rss_kb == 0 && state != 'Z' {
                 continue;
             }
 
@@ -967,7 +987,6 @@ fn read_processes(limit: usize) -> Vec<ProcessInfo> {
     }
 
     procs.sort_by(|a, b| b.rss_kb.cmp(&a.rss_kb));
-    procs.truncate(limit);
     procs
 }
 
@@ -1468,6 +1487,7 @@ fn apply_colors(
          window.sparky label, popover.sparky label {{ color: {fg}; font-size: {fs}pt; }}\n\
          window.sparky label.proc-desc {{ color: {fg}; opacity: 0.78; font-size: {desc_fs}pt; }}\n\
          window.sparky.help label {{ font-size: {hfs}pt; }}\n\
+         window.sparky tooltip {{ background-color: {bg}; color: {fg}; border: 1px solid {fg}; }}\n\
          window.sparky list, window.sparky list > row,\n\
          window.sparky list > row:hover, window.sparky list > row:selected {{\n\
              background-color: {bg};\n\

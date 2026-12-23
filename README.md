@@ -4,7 +4,7 @@ A small system monitor for the Linux desktop. It shows CPU use, memory and tempe
 
 - **Live readings**, updated every 2 seconds. Temperature shows N/A if your computer has no sensor it can read.
 - **Tray icon:** click it to show or hide the monitor.
-- **Processes window:** the 20 programs using the most memory, with plain explanations. You can ask your own programs to close; it never forces them.
+- **Processes window:** every running program, highest memory use first, with plain explanations. You can ask your own programs to close; it never forces them.
 - **Settings:** colors, text size, and always on top (X11 only).
 - **Built-in help:** right-click the monitor and choose Help.
 
