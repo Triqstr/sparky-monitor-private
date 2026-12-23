@@ -10,9 +10,9 @@ use gtk4::gdk::{ModifierType, RGBA};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, CheckButton, ColorButton, CssProvider,
-    EventControllerKey, Expander, GestureClick, Label, ListBox, ListBoxRow, Orientation,
-    PolicyType, ScrolledWindow, SelectionMode, SpinButton, Window,
+    AboutDialog, Align, Application, ApplicationWindow, Box as GtkBox, CheckButton, ColorButton,
+    CssProvider, EventControllerKey, Expander, GestureClick, Label, ListBox, ListBoxRow,
+    Orientation, PolicyType, ScrolledWindow, SelectionMode, SpinButton, Window,
 };
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
@@ -20,8 +20,9 @@ use tray_icon::{
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ClientMessageEvent, ConnectionExt as _, EventMask,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, PropMode,
 };
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::monitor::{refresh_interval, Monitor};
 use crate::sensors;
@@ -55,11 +56,13 @@ const HELP_TEXT: &str = concat!(
     "• Quit — closes Sparky Monitor.\n",
     "\n",
     "PROCESSES WINDOW\n",
-    "• Opens as a separate window above the widget.\n",
+    "• Opens maximized as a standard window with minimize, maximize, and restore controls.\n",
     "• Shows the 20 processes using the most memory, highest first, and updates every 2 seconds.\n",
     "• The Help expander explains how to read the window; click it to collapse or expand.\n",
-    "• Columns: Process (PID), Memory (RAM), Status, Action.\n",
+    "• Columns: Process, Memory (RAM), Status, Action.\n",
+    "• Each process row shows a plain-English description, PID, and owner under its name.\n",
     "• Hover over column titles or rows for plain-English explanations.\n",
+    "• Browser sub-processes show their role in parentheses: chrome (renderer), chrome (GPU), chrome (utility), firefox (content #42), firefox (main). True tab titles are not available from the kernel — check your browser's built-in task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before killing browser rows.\n",
     "• Status meanings: Running (using CPU), Sleeping (waiting), Waiting for disk (I/O), Stopped (paused), Zombie (finished but not cleaned up), Idle (kernel thread), Dead (exiting).\n",
     "• Safe To Kill — the process belongs to you and is not a critical system or desktop process. Clicking sends a polite termination signal (SIGTERM). Most apps close cleanly; some may ask to save work.\n",
     "• Don't Kill — Sparky Monitor will not touch this process. This includes system processes, root-owned processes, kernel threads, your desktop session, this app itself, and its parent chain (terminal/shell).\n",
@@ -196,11 +199,14 @@ pub fn create_widget(app: &Application) {
         shown: Rc::new(Cell::new(true)),
     };
 
-    // Apply always-on-top once the window has a real X11 surface.
+    // Apply always-on-top after the window is mapped. The WM ignores
+    // _NET_WM_STATE messages for windows that haven't been mapped yet,
+    // so connect_realize is too early. connect_map also fires again
+    // after minimize()/present(), which re-applies the state.
     {
-        let state_for_realize = state.clone();
-        window.connect_realize(move |_| {
-            apply_always_on_top(&state_for_realize);
+        let state_for_map = state.clone();
+        window.connect_map(move |_| {
+            apply_always_on_top(&state_for_map);
         });
     }
 
@@ -273,7 +279,7 @@ fn set_always_on_top(window: &ApplicationWindow, on_top: bool) {
     let Some(surface) = window.surface() else {
         return;
     };
-    let Some(x11_surface) = surface.downcast_ref::<X11Surface>() else {
+    let Ok(x11_surface) = surface.downcast::<X11Surface>() else {
         // Not running on X11 (e.g. native Wayland) — silently do nothing.
         return;
     };
@@ -284,24 +290,46 @@ fn set_always_on_top(window: &ApplicationWindow, on_top: bool) {
     };
     let root = conn.setup().roots[screen_num].root;
 
-    let Ok(state_cookie) = conn.intern_atom(false, b"_NET_WM_STATE") else {
-        return;
-    };
-    let Ok(above_cookie) = conn.intern_atom(false, b"_NET_WM_STATE_ABOVE") else {
-        return;
-    };
-    let state_atom = match state_cookie.reply() {
-        Ok(r) => r.atom,
-        Err(_) => return,
-    };
-    let above_atom = match above_cookie.reply() {
-        Ok(r) => r.atom,
-        Err(_) => return,
-    };
+    let state_atom = conn
+        .intern_atom(false, b"_NET_WM_STATE")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
+    let above_atom = conn
+        .intern_atom(false, b"_NET_WM_STATE_ABOVE")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
 
-    // _NET_WM_STATE action: 0 = remove, 1 = add, 2 = toggle.
+    if state_atom == 0 || above_atom == 0 {
+        return;
+    }
+
+    let mut current: Vec<u32> = Vec::new();
+    if let Ok(cookie) = conn.get_property(false, xid, state_atom, AtomEnum::ATOM, 0, 1024) {
+        if let Ok(reply) = cookie.reply() {
+            if let Some(iter) = reply.value32() {
+                current = iter.collect();
+            }
+        }
+    }
+
+    let mut new_atoms: Vec<u32> = current.into_iter().filter(|&a| a != above_atom).collect();
+    if on_top {
+        new_atoms.push(above_atom);
+    }
+
+    let _ = conn.change_property32(
+        PropMode::REPLACE,
+        xid,
+        state_atom,
+        AtomEnum::ATOM,
+        &new_atoms,
+    );
+
     let action: u32 = if on_top { 1 } else { 0 };
-
     let event = ClientMessageEvent {
         response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
         format: 32,
@@ -418,6 +446,13 @@ fn hide_window(state: &AppState) {
 fn show_window(state: &AppState) {
     state.window.present();
     state.shown.set(true);
+
+    if state.settings.borrow().always_on_top {
+        let state = state.clone();
+        glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            apply_always_on_top(&state);
+        });
+    }
 }
 
 fn toggle_window(state: &AppState) {
@@ -432,6 +467,10 @@ fn toggle_window(state: &AppState) {
 struct ProcessInfo {
     pid: u32,
     name: String,
+    process_type: Option<String>,
+    description: String,
+    cmd_hint: Option<String>,
+    owner: String,
     rss_kb: u64,
     state: char,
     safe_to_kill: bool,
@@ -447,6 +486,7 @@ struct RowData {
 struct ProcessRow {
     row: ListBoxRow,
     name: Label,
+    desc: Label,
     mem: Label,
     state: Label,
     button: gtk4::Button,
@@ -461,18 +501,15 @@ fn open_processes(state: &AppState) {
 
     let win = Window::builder()
         .title("Sparky Monitor — Processes")
-        .default_width(660)
-        .default_height(520)
+        .default_width(900)
+        .default_height(650)
         .resizable(true)
+        .decorated(true)
         .build();
     win.add_css_class("sparky");
 
     if let Some(app) = state.window.application() {
         win.set_application(Some(&app));
-    }
-    // Keep the Processes window on top of the main widget window.
-    if state.shown.get() {
-        win.set_transient_for(Some(&state.window));
     }
 
     attach_font_shortcuts(&win, state);
@@ -483,7 +520,6 @@ fn open_processes(state: &AppState) {
     outer.set_margin_start(12);
     outer.set_margin_end(12);
 
-    // Collapsible help: intro + status hints.
     let help_box = GtkBox::new(Orientation::Vertical, 6);
     help_box.set_margin_top(6);
     help_box.set_margin_bottom(6);
@@ -492,7 +528,10 @@ fn open_processes(state: &AppState) {
         "What is this window?\n\
          Every app and background service on your computer is a \"process\". \
          This list shows the 20 processes using the most memory right now, sorted from highest to lowest.\n\
-         Hover over any column title or row for plain-English explanations. \
+         Each row includes a plain-English description, PID, and owner under the process name. \
+         Browser sub-processes show their role in parentheses, e.g. chrome (renderer) or firefox (content #42), \
+         with a reminder to check your browser's own task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before closing them. \
+         Hover over any column title or row for more details. \
          This view is read-only except for the Safe To Kill buttons, so you can explore safely.",
     ));
     intro.set_wrap(true);
@@ -537,12 +576,12 @@ fn open_processes(state: &AppState) {
     header.set_margin_end(10);
     header.set_margin_top(4);
 
-    let col_proc = Label::new(Some("Process (PID)"));
+    let col_proc = Label::new(Some("Process"));
     col_proc.set_halign(Align::Start);
     col_proc.set_hexpand(true);
     col_proc.set_xalign(0.0);
     col_proc.set_tooltip_text(Some(
-        "The program's name and its Process ID (PID). Every running program gets a unique number so the system can identify it.",
+        "The program's name, with its browser sub-process role in parentheses when applicable, followed by a plain-English description, PID, and owner. Hover over a row to see the full command line and details.",
     ));
 
     let col_mem = Label::new(Some("Memory (RAM)"));
@@ -578,8 +617,6 @@ fn open_processes(state: &AppState) {
     let list = ListBox::new();
     list.set_selection_mode(SelectionMode::None);
 
-    // Create the row widgets once; refreshes update them in place so the
-    // scrolled window never loses its scroll position.
     let rows = Rc::new(build_process_rows(&list, &status));
 
     let scrolled = ScrolledWindow::builder()
@@ -618,6 +655,7 @@ fn open_processes(state: &AppState) {
     });
 
     *state.processes_window.borrow_mut() = Some(win.clone());
+    win.maximize();
     win.present();
 }
 
@@ -634,9 +672,19 @@ fn build_process_rows(list: &ListBox, status: &Label) -> Vec<ProcessRow> {
 
         let name_label = Label::new(None);
         name_label.set_halign(Align::Start);
-        name_label.set_hexpand(true);
         name_label.set_xalign(0.0);
         name_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+        let desc_label = Label::new(None);
+        desc_label.set_halign(Align::Start);
+        desc_label.set_xalign(0.0);
+        desc_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        desc_label.add_css_class("proc-desc");
+
+        let name_box = GtkBox::new(Orientation::Vertical, 2);
+        name_box.set_hexpand(true);
+        name_box.append(&name_label);
+        name_box.append(&desc_label);
 
         let mem_label = Label::new(None);
         mem_label.set_width_chars(11);
@@ -651,6 +699,7 @@ fn build_process_rows(list: &ListBox, status: &Label) -> Vec<ProcessRow> {
         let button = gtk4::Button::with_label("Don't Kill");
         button.set_size_request(130, -1);
         button.set_halign(Align::End);
+        button.set_valign(Align::Center);
         button.set_sensitive(false);
 
         let data = Rc::new(RefCell::new(RowData {
@@ -734,7 +783,7 @@ fn build_process_rows(list: &ListBox, status: &Label) -> Vec<ProcessRow> {
             });
         }
 
-        hbox.append(&name_label);
+        hbox.append(&name_box);
         hbox.append(&mem_label);
         hbox.append(&state_col);
         hbox.append(&button);
@@ -744,6 +793,7 @@ fn build_process_rows(list: &ListBox, status: &Label) -> Vec<ProcessRow> {
         rows.push(ProcessRow {
             row,
             name: name_label,
+            desc: desc_label,
             mem: mem_label,
             state: state_col,
             button,
@@ -770,7 +820,16 @@ fn update_process_rows(rows: &[ProcessRow], summary: &Label) {
     for (i, pr) in rows.iter().enumerate() {
         if let Some(p) = procs.get(i) {
             pr.row.set_visible(true);
-            pr.name.set_text(&format!("{}  (PID {})", p.name, p.pid));
+
+            let display_name = match &p.process_type {
+                Some(t) => format!("{} ({})", p.name, t),
+                None => p.name.clone(),
+            };
+            pr.name.set_text(&display_name);
+            pr.desc.set_text(&format!(
+                "{} · PID {} · {}",
+                p.description, p.pid, p.owner
+            ));
 
             let mem_text = format_kb(p.rss_kb);
             pr.mem.set_text(&mem_text);
@@ -784,7 +843,7 @@ fn update_process_rows(rows: &[ProcessRow], summary: &Label) {
                     d.terminating = false;
                 }
                 d.pid = Some(p.pid);
-                d.name = p.name.clone();
+                d.name = display_name.clone();
                 d.safe = p.safe_to_kill;
                 d.terminating
             };
@@ -800,13 +859,36 @@ fn update_process_rows(rows: &[ProcessRow], summary: &Label) {
                 pr.button.set_sensitive(false);
             }
 
+            let (type_line, browser_warning) = match &p.process_type {
+                Some(t) => (
+                    format!("Type: {t} (browser sub-process)\n"),
+                    "\nWarning: Linux does not expose which tab belongs to this process. Check your browser's task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before killing it.\n",
+                ),
+                None => (String::new(), ""),
+            };
+            let cmd_line = match &p.cmd_hint {
+                Some(c) => format!("Command: {c}\n"),
+                None => String::new(),
+            };
+
             pr.row.set_tooltip_text(Some(&format!(
                 "Program: {} (Process ID {})\n\
-                 Memory used: {}\n\
-                 What it is doing: {} — {}.\n\n\
+                 Description: {}\n\
+                 Owner: {}\n\
+                 {}{}Memory used: {}\n\
+                 What it is doing: {} — {}.{}\n\n\
                  A process is simply a running program or background service. \
                  It uses its own space in memory (RAM) so it doesn't interfere with other programs.",
-                p.name, p.pid, mem_text, status_short, status_expl
+                p.name,
+                p.pid,
+                p.description,
+                p.owner,
+                type_line,
+                cmd_line,
+                mem_text,
+                status_short,
+                status_expl,
+                browser_warning
             )));
         } else {
             {
@@ -852,8 +934,6 @@ fn read_processes(limit: usize) -> Vec<ProcessInfo> {
 
             let (rss_kb, uid) = read_proc_status(pid);
 
-            // Skip kernel idle threads with no user memory to keep the list
-            // approachable for new users.
             if rss_kb == 0 && state == 'I' {
                 continue;
             }
@@ -867,9 +947,18 @@ fn read_processes(limit: usize) -> Vec<ProcessInfo> {
                 && !is_critical_process(&comm)
                 && matches!(state, 'R' | 'S' | 'T' | 't');
 
+            let process_type = read_process_type(pid, &comm);
+            let cmd_hint = read_cmdline_hint(pid);
+            let owner = read_owner_label(uid, own_uid);
+            let description = describe_process(&comm, process_type.as_deref(), cmd_hint.as_deref());
+
             procs.push(ProcessInfo {
                 pid,
                 name: comm,
+                process_type,
+                description,
+                cmd_hint,
+                owner,
                 rss_kb,
                 state,
                 safe_to_kill,
@@ -880,6 +969,145 @@ fn read_processes(limit: usize) -> Vec<ProcessInfo> {
     procs.sort_by(|a, b| b.rss_kb.cmp(&a.rss_kb));
     procs.truncate(limit);
     procs
+}
+
+fn read_owner_label(uid: Option<u32>, own_uid: Option<u32>) -> String {
+    match uid {
+        Some(0) => "root".to_string(),
+        Some(u) if Some(u) == own_uid => "your user".to_string(),
+        Some(u) => format!("UID {u}"),
+        None => "unknown owner".to_string(),
+    }
+}
+
+fn describe_process(comm: &str, process_type: Option<&str>, cmd_hint: Option<&str>) -> String {
+    if let Some(role) = process_type {
+        let base = match role {
+            "main" => "Browser main/UI process (coordinates windows, tabs, and network)",
+            "renderer" => "Browser tab/page renderer (runs HTML, CSS, and JavaScript)",
+            "GPU" => "Browser graphics process (hardware compositing & WebGL)",
+            "utility" => "Browser helper/sandboxed utility worker",
+            other if other.starts_with("content") => {
+                return format!(
+                    "Browser content worker ({other}) — check browser task manager before killing"
+                );
+            }
+            other => return format!(
+                "Browser sub-process ({other}) — check browser task manager before killing"
+            ),
+        };
+        return format!("{base} — check browser task manager before killing");
+    }
+
+    let lower = comm.to_lowercase();
+    let known = match lower.as_str() {
+        "systemd" => Some("Init & service manager (system supervisor)"),
+        "xorg" | "xwayland" => Some("X11 display server (draws desktop windows)"),
+        "pipewire" | "wireplumber" | "pulseaudio" => Some("Audio server & session routing"),
+        "dbus-daemon" | "dbus-broker" => Some("Desktop message bus (IPC between apps)"),
+        "networkmanager" => Some("Network connection manager"),
+        "code" | "electron" => Some("Desktop app / editor runtime"),
+        "cargo" | "rustc" => Some("Rust build tool / compiler"),
+        "bash" | "zsh" | "fish" | "sh" => Some("Command-line shell"),
+        _ if lower.starts_with("kworker") => Some("Kernel background work queue"),
+        _ if lower.starts_with("systemd-") => Some("Systemd background daemon"),
+        _ => None,
+    };
+
+    if let Some(desc) = known {
+        return desc.to_string();
+    }
+
+    if let Some(cmd) = cmd_hint {
+        format!("Running command: {cmd}")
+    } else {
+        "Background service or application process".to_string()
+    }
+}
+
+fn read_cmdline_hint(pid: u32) -> Option<String> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let parts: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" ");
+    let trimmed: String = joined.chars().take(90).collect();
+    Some(if joined.chars().count() > 90 {
+        format!("{trimmed}…")
+    } else {
+        trimmed
+    })
+}
+
+fn read_process_type(pid: u32, comm: &str) -> Option<String> {
+    let comm_lower = comm.to_lowercase();
+    let is_browser = ["chrome", "chromium", "brave", "edge", "vivaldi", "opera", "firefox"]
+        .iter()
+        .any(|b| comm_lower.starts_with(b));
+    if !is_browser {
+        return None;
+    }
+
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let cmdline = String::from_utf8_lossy(&raw);
+    let args: Vec<&str> = cmdline.split('\0').filter(|s| !s.is_empty()).collect();
+    if args.is_empty() {
+        return None;
+    }
+
+    for arg in &args {
+        if let Some(t) = arg.strip_prefix("--type=") {
+            let label = match t {
+                "renderer" => "renderer",
+                "gpu-process" => "GPU",
+                "utility" => "utility",
+                "zygote" => "zygote",
+                "zygote-crashed" => "zygote crashed",
+                "ppapi" => "plugin",
+                "extension" => "extension",
+                "service" => "service",
+                other => other,
+            };
+            return Some(label.to_string());
+        }
+    }
+
+    if args.iter().any(|a| *a == "-contentproc") {
+        for i in 0..args.len().saturating_sub(1) {
+            if args[i] == "-childID" {
+                return Some(format!("content #{}", args[i + 1]));
+            }
+        }
+        return Some("content".to_string());
+    }
+
+    let exe_basename = args[0].rsplit('/').next().unwrap_or("");
+    let exact_browsers = [
+        "chrome",
+        "chromium",
+        "chromium-browser",
+        "brave",
+        "brave-browser",
+        "edge",
+        "microsoft-edge",
+        "vivaldi",
+        "vivaldi-stable",
+        "opera",
+        "firefox",
+        "firefox-esr",
+        "firefox-bin",
+    ];
+    if exact_browsers.iter().any(|b| exe_basename == *b) {
+        return Some("main".to_string());
+    }
+
+    None
 }
 
 fn read_proc_status(pid: u32) -> (u64, Option<u32>) {
@@ -1134,7 +1362,6 @@ fn open_settings(state: &AppState) {
     help_row.append(&spin);
     container.append(&help_row);
 
-    // Always on top (X11 only; hidden on other backends).
     let on_top = CheckButton::with_label("Always on top");
     on_top.set_active(state.settings.borrow().always_on_top);
     {
@@ -1202,108 +1429,89 @@ fn apply_colors(
     font_size: u32,
     help_font_size: u32,
 ) {
+    let desc_fs = font_size.saturating_sub(1).max(6);
     let css = format!(
         "window.sparky {{ background-color: {bg}; color: {fg}; }}\n\
          popover.sparky, popover.sparky box {{ background-color: {bg}; color: {fg}; }}\n\
          window.sparky label, popover.sparky label {{ color: {fg}; font-size: {fs}pt; }}\n\
+         window.sparky label.proc-desc {{ color: {fg}; opacity: 0.78; font-size: {desc_fs}pt; }}\n\
+         window.sparky.help label {{ font-size: {hfs}pt; }}\n\
          window.sparky list, window.sparky list > row,\n\
-         window.sparky list > row:hover, window.sparky list > row:selected {{ \
-             background-color: {bg}; \
+         window.sparky list > row:hover, window.sparky list > row:selected {{\n\
+             background-color: {bg};\n\
          }}\n\
-         window.sparky scrolledwindow {{ background-color: {bg}; }}\n\
-         window.sparky expander > title, window.sparky expander > button,\n\
-         window.sparky expander button {{ \
-             background-color: transparent; \
-             background-image: none; \
-             border: none; \
-             box-shadow: none; \
-             color: {fg}; \
+         window.sparky scrolledwindow, window.sparky.help scrolledwindow {{\n\
+             background-color: {bg};\n\
          }}\n\
-         window.sparky list row button, window.sparky list row button:hover {{ \
-             background-color: {bg}; \
-             background-image: none; \
-             color: {fg}; \
-             border: 1px solid {fg}; \
+         window.sparky expander > title, window.sparky expander > button {{\n\
+             color: {fg}; font-size: {fs}pt;\n\
          }}\n\
-         window.sparky list row button:disabled {{ \
-             color: {fg}; \
-             opacity: 0.55; \
+         window.sparky button, popover.sparky button {{\n\
+             background-image: none;\n\
+             background-color: {bg}; color: {fg}; font-size: {fs}pt;\n\
+             border: 1px solid {fg}; border-radius: 4px; padding: 4px 10px;\n\
          }}\n\
-         popover.sparky button {{ \
-             background-color: {bg}; \
-             background-image: none; \
-             color: {fg}; \
-             border: 1px solid {fg}; \
+         window.sparky button:hover, popover.sparky button:hover {{\n\
+             background-image: none;\n\
+             background-color: {fg}; color: {bg};\n\
          }}\n\
-         window.sparky-help label {{ font-size: {hfs}pt; }}",
+         window.sparky button:disabled {{\n\
+             background-image: none;\n\
+             background-color: {bg}; color: {fg}; opacity: 0.45;\n\
+             border-color: {fg};\n\
+         }}\n",
         bg = bg_hex,
         fg = fg_hex,
         fs = font_size,
+        desc_fs = desc_fs,
         hfs = help_font_size,
     );
     provider.load_from_data(&css);
 }
 
-fn hex_to_rgba(hex: &str) -> RGBA {
-    let s = hex.trim_start_matches('#');
-    if s.len() == 6 {
-        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(0) as f32 / 255.0;
-        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(0) as f32 / 255.0;
-        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(0) as f32 / 255.0;
-        RGBA::new(r, g, b, 1.0)
-    } else {
-        RGBA::new(0.0, 0.0, 0.0, 1.0)
-    }
-}
-
-fn rgba_to_hex(c: &RGBA) -> String {
-    format!(
-        "#{:02x}{:02x}{:02x}",
-        (c.red() * 255.0).round() as u8,
-        (c.green() * 255.0).round() as u8,
-        (c.blue() * 255.0).round() as u8
-    )
-}
-
 fn setup_tray(state: AppState) {
     let menu = Menu::new();
-    let toggle_item = MenuItem::new("Show / Hide", true, None);
-    let settings_item = MenuItem::new("Settings", true, None);
-    let help_item = MenuItem::new("Help", true, None);
-    let separator = PredefinedMenuItem::separator();
-    let about_item = MenuItem::new("About", true, None);
-    let quit_item = MenuItem::new("Quit", true, None);
+    let _ = menu.append(&MenuItem::with_id("show", "Show / Hide", true, None));
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&MenuItem::with_id("settings", "Settings", true, None));
+    let _ = menu.append(&MenuItem::with_id("help", "Help", true, None));
+    let _ = menu.append(&MenuItem::with_id("about", "About", true, None));
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&MenuItem::with_id("quit", "Quit", true, None));
 
-    menu.append(&toggle_item).expect("append toggle");
-    menu.append(&settings_item).expect("append settings");
-    menu.append(&help_item).expect("append help");
-    menu.append(&separator).expect("append separator");
-    menu.append(&about_item).expect("append about");
-    menu.append(&quit_item).expect("append quit");
-
-    let tray = match TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("Sparky Monitor")
-        .with_icon(build_tray_icon())
-        .build()
-    {
-        Ok(tray) => tray,
-        Err(err) => {
-            eprintln!("Sparky Monitor: failed to create tray icon: {err}");
-            return;
-        }
+    let icon = match build_tray_icon() {
+        Ok(i) => i,
+        Err(_) => return,
     };
 
-    let toggle_id = toggle_item.id().clone();
-    let settings_id = settings_item.id().clone();
-    let help_id = help_item.id().clone();
-    let about_id = about_item.id().clone();
-    let quit_id = quit_item.id().clone();
+    if let Ok(tray) = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_icon(icon)
+        .with_tooltip("Sparky Monitor")
+        .build()
+    {
+        Box::leak(Box::new(tray));
+    }
+
+    let menu_channel = MenuEvent::receiver();
+    let tray_channel = TrayIconEvent::receiver();
 
     glib::timeout_add_local(Duration::from_millis(50), move || {
-        let _ = &tray;
-
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+        while let Ok(event) = menu_channel.try_recv() {
+            match event.id().as_ref() {
+                "show" => toggle_window(&state),
+                "settings" => open_settings(&state),
+                "help" => show_help(&state),
+                "about" => show_about(&state.window),
+                "quit" => {
+                    if let Some(app) = state.window.application() {
+                        app.quit();
+                    }
+                }
+                _ => {}
+            }
+        }
+        while let Ok(event) = tray_channel.try_recv() {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -1313,41 +1521,55 @@ fn setup_tray(state: AppState) {
                 toggle_window(&state);
             }
         }
-
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == toggle_id {
-                toggle_window(&state);
-            } else if event.id == settings_id {
-                open_settings(&state);
-            } else if event.id == help_id {
-                show_help(&state);
-            } else if event.id == about_id {
-                show_about(&state.window);
-            } else if event.id == quit_id {
-                if let Some(app) = state.window.application() {
-                    app.quit();
-                }
-            }
-        }
-
         glib::ControlFlow::Continue
     });
+}
+
+fn build_tray_icon() -> Result<Icon, tray_icon::BadIcon> {
+    const SIZE: u32 = 32;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let idx = ((y * SIZE + x) * 4) as usize;
+            let in_screen = x >= 6 && x < SIZE - 6 && y >= 6 && y < SIZE - 10;
+            let in_stand =
+                x >= SIZE / 2 - 3 && x <= SIZE / 2 + 3 && y >= SIZE - 10 && y < SIZE - 4;
+            let in_base = x >= 8 && x < SIZE - 8 && y >= SIZE - 5 && y < SIZE - 2;
+            if in_screen {
+                rgba[idx] = 0xfa;
+                rgba[idx + 1] = 0xfa;
+                rgba[idx + 2] = 0xfa;
+                rgba[idx + 3] = 0xff;
+            } else if in_stand || in_base {
+                rgba[idx] = 0x2e;
+                rgba[idx + 1] = 0x34;
+                rgba[idx + 2] = 0x36;
+                rgba[idx + 3] = 0xff;
+            } else {
+                rgba[idx] = 0x00;
+                rgba[idx + 1] = 0x00;
+                rgba[idx + 2] = 0x00;
+                rgba[idx + 3] = 0x00;
+            }
+        }
+    }
+
+    Icon::from_rgba(rgba, SIZE, SIZE)
 }
 
 fn show_help(state: &AppState) {
     let win = Window::builder()
         .title("Sparky Monitor — Help")
-        .default_width(640)
-        .default_height(560)
+        .default_width(760)
+        .default_height(600)
         .resizable(true)
         .build();
-    win.add_css_class("sparky-help");
+    win.add_css_class("sparky");
+    win.add_css_class("help");
 
     if let Some(app) = state.window.application() {
         win.set_application(Some(&app));
-    }
-    if state.shown.get() {
-        win.set_transient_for(Some(&state.window));
     }
 
     attach_help_font_shortcuts(&win, state);
@@ -1356,6 +1578,8 @@ fn show_help(state: &AppState) {
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
         .build();
+    scrolled.set_vexpand(true);
+    scrolled.set_hexpand(true);
 
     let label = Label::new(Some(HELP_TEXT));
     label.set_wrap(true);
@@ -1365,6 +1589,7 @@ fn show_help(state: &AppState) {
     label.set_margin_bottom(16);
     label.set_margin_start(16);
     label.set_margin_end(16);
+    label.set_selectable(true);
 
     scrolled.set_child(Some(&label));
     win.set_child(Some(&scrolled));
@@ -1372,39 +1597,36 @@ fn show_help(state: &AppState) {
 }
 
 fn show_about(window: &ApplicationWindow) {
-    let dialog = gtk4::AboutDialog::builder()
-        .transient_for(window)
+    let about = AboutDialog::builder()
         .modal(true)
         .program_name("Sparky Monitor")
-        .version("0.1.0")
-        .comments("A lightweight desktop system monitor.")
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments("A small desktop system monitor showing CPU, RAM, and temperature.")
+        .website("https://github.com/Triqstr/sparky-monitor")
+        .license_type(gtk4::License::MitX11)
         .build();
-
-    dialog.present();
+    about.set_transient_for(Some(window));
+    about.present();
 }
 
-fn build_tray_icon() -> Icon {
-    const SIZE: u32 = 16;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let i = ((y * SIZE + x) * 4) as usize;
-
-            let is_screen = x >= 1 && x < SIZE - 1 && y >= 1 && y < SIZE - 5;
-            let is_stand = (x == SIZE / 2 - 1 || x == SIZE / 2)
-                && y >= SIZE - 5
-                && y < SIZE - 2;
-            let is_base = y == SIZE - 2 && x >= 4 && x < SIZE - 4;
-
-            if is_screen || is_stand || is_base {
-                rgba[i] = 120;
-                rgba[i + 1] = 180;
-                rgba[i + 2] = 255;
-                rgba[i + 3] = 255;
-            }
-        }
+fn hex_to_rgba(hex: &str) -> RGBA {
+    let hex = hex.trim_start_matches('#');
+    let parse = |s: &str| u8::from_str_radix(s, 16).unwrap_or(0);
+    if hex.len() >= 6 {
+        let r = parse(&hex[0..2]);
+        let g = parse(&hex[2..4]);
+        let b = parse(&hex[4..6]);
+        RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
+    } else {
+        RGBA::new(0.0, 0.0, 0.0, 1.0)
     }
+}
 
-    Icon::from_rgba(rgba, SIZE, SIZE).expect("invalid RGBA data for tray icon")
+fn rgba_to_hex(rgba: &RGBA) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (rgba.red() * 255.0).round() as u8,
+        (rgba.green() * 255.0).round() as u8,
+        (rgba.blue() * 255.0).round() as u8,
+    )
 }
