@@ -1,3 +1,4 @@
+mod history;
 mod monitor;
 mod placement;
 mod sensors;

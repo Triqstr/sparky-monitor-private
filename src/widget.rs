@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::process::Command;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gdk4_x11::X11Surface;
 use gtk4::gdk::{ModifierType, RGBA};
@@ -24,6 +24,7 @@ use x11rb::protocol::xproto::{
     StackMode,
 };
 
+use crate::history::{History, HistoryView, Sample};
 use crate::monitor::{refresh_interval, Monitor};
 use crate::placement::{Placement, Position};
 use crate::sensors;
@@ -53,6 +54,7 @@ const HELP_TEXT: &str = concat!(
     "• Minimize — hides the widget (keeps its position in memory).\n",
     "• Show — brings the widget back.\n",
     "• Processes — opens the Processes window.\n",
+    "• History — opens graphs of the last 5 minutes.\n",
     "• Settings — opens the color settings window.\n",
     "• Help — opens this help window.\n",
     "• Check for Updates — looks on GitHub for a newer version. If there is one, you can install it from there. You need your password to install it.\n",
@@ -70,16 +72,22 @@ const HELP_TEXT: &str = concat!(
     "• Hover over column titles or rows for plain-English explanations.\n",
     "• Browser sub-processes show their role in parentheses: chrome (renderer), chrome (GPU), chrome (utility), firefox (content #42), firefox (main). True tab titles are not available from the kernel — check your browser's built-in task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before killing browser rows.\n",
     "• Status meanings: Running (using CPU), Sleeping (waiting), Waiting for disk (I/O), Stopped (paused), Zombie (finished but not cleaned up), Idle (kernel thread), Dead (exiting).\n",
-    "• Safe To Kill — the process belongs to you and is not a critical system or desktop process. Clicking sends a polite termination signal (SIGTERM). Most apps close cleanly; some may ask to save work.\n",
+    "• Safe To Kill — the process belongs to you and is not a critical system or desktop process. Clicking asks you to confirm, then sends a polite termination signal (SIGTERM). Most apps close cleanly; some may ask to save work.\n",
     "• Don't Kill — Sparky Monitor will not touch this process. This includes system processes, root-owned processes, kernel threads, your desktop session, this app itself, and its parent chain (terminal/shell).\n",
     "• The Action button is disabled for Don't Kill processes to prevent accidents.\n",
-    "• After clicking Safe To Kill, the button shows Terminating… until the process exits.\n",
+    "• After you confirm, the button shows Terminating… If the process is still open after 10 seconds, you can ask it again.\n",
     "• The status line near the top reports the result of the last action.\n",
     "• Scrolling is preserved while the list refreshes.\n",
     "• This view is otherwise read-only: it never changes process priorities or system settings.\n",
     "\n",
+    "HISTORY WINDOW\n",
+    "• Shows CPU, memory, and temperature as line graphs for the last 5 minutes, using your colors.\n",
+    "• Point at a graph to see the readings at that moment.\n",
+    "• Sparky Monitor remembers these readings while it is running, even if this window is closed. They are not saved to a file.\n",
+    "• A gap in a line means there was no reading.\n",
+    "\n",
     "SETTINGS WINDOW\n",
-    "• Background — choose the background color for the widget, right-click menu, and Processes window.\n",
+    "• Background — choose the background color for the widget, right-click menu, Processes window, and History window.\n",
     "• Font — choose the text color for those same windows.\n",
     "• Help font size — choose the text size used in this Help window.\n",
     "• Always on top — keep the widget above other normal windows (X11 / XFCE only).\n",
@@ -87,11 +95,11 @@ const HELP_TEXT: &str = concat!(
     "• The Settings window itself keeps the normal system theme so its controls stay easy to read.\n",
     "\n",
     "KEYBOARD SHORTCUTS\n",
-    "When the main widget or the Processes window has focus:\n",
+    "When the main widget, the Processes window, or the History window has focus:\n",
     "• Ctrl+plus (or Ctrl+=) — increase font size.\n",
     "• Ctrl+minus — decrease font size.\n",
     "• Ctrl+0 — reset font size to the default (11 pt).\n",
-    "Font size is saved and applies to the widget, popover, and Processes window.\n",
+    "Font size is saved and applies to the widget, popover, Processes window, and History window.\n",
     "When the Help window has focus:\n",
     "• Ctrl+plus / Ctrl+minus — change the Help text size.\n",
     "• Ctrl+0 — reset the Help text size to the default (11 pt).\n",
@@ -118,6 +126,8 @@ pub struct AppState {
     settings_window: Rc<RefCell<Option<Window>>>,
     update_window: Rc<RefCell<Option<Window>>>,
     processes_window: Rc<RefCell<Option<Window>>>,
+    history: Rc<RefCell<History>>,
+    history_view: Rc<RefCell<Option<Rc<HistoryView>>>>,
     shown: Rc<Cell<bool>>,
     placement: Rc<RefCell<Option<Placement>>>,
 }
@@ -182,6 +192,11 @@ pub fn create_widget(app: &Application) -> AppState {
     let temperature_label = temperature.clone();
     let monitor_ref = Rc::clone(&monitor);
 
+    let history = Rc::new(RefCell::new(History::default()));
+    let history_view: Rc<RefCell<Option<Rc<HistoryView>>>> = Rc::new(RefCell::new(None));
+    let history_ref = Rc::clone(&history);
+    let history_view_ref = Rc::clone(&history_view);
+
     glib::timeout_add_local(refresh_interval(), move || {
         let mut monitor = monitor_ref.borrow_mut();
         monitor.refresh();
@@ -189,14 +204,33 @@ pub fn create_widget(app: &Application) -> AppState {
         cpu_label.set_text(&format!("CPU: {:.1}%", monitor.cpu_usage()));
         memory_label.set_text(&format!("RAM: {}", monitor.memory_display()));
 
-        let temperature_text = sensors::read_temperature()
-            .map(|reading| match reading.other_sensor {
+        let temperature = sensors::read_temperature();
+        let temperature_text = temperature
+            .as_ref()
+            .map(|reading| match &reading.other_sensor {
                 None => format!("Temperature: {:.1} °C", reading.celsius),
                 Some(name) => format!("Temperature ({name}): {:.1} °C", reading.celsius),
             })
             .unwrap_or_else(|| "Temperature: N/A".to_string());
 
         temperature_label.set_text(&temperature_text);
+
+        // Kept even while the History window is closed, so that it can show
+        // what happened before it was opened.
+        let sample = Sample {
+            at: Instant::now(),
+            cpu: monitor.cpu_usage(),
+            memory: monitor.memory_used(),
+            celsius: temperature.as_ref().map(|reading| reading.celsius),
+        };
+        history_ref.borrow_mut().add(
+            sample,
+            monitor.memory_total(),
+            temperature.and_then(|reading| reading.other_sensor),
+        );
+        if let Some(view) = history_view_ref.borrow().as_ref() {
+            view.update();
+        }
 
         glib::ControlFlow::Continue
     });
@@ -208,6 +242,8 @@ pub fn create_widget(app: &Application) -> AppState {
         settings_window: Rc::new(RefCell::new(None)),
         update_window: Rc::new(RefCell::new(None)),
         processes_window: Rc::new(RefCell::new(None)),
+        history,
+        history_view,
         shown: Rc::new(Cell::new(true)),
         placement: Rc::new(RefCell::new(None)),
     };
@@ -240,6 +276,7 @@ pub fn create_widget(app: &Application) -> AppState {
             ("Minimize", "minimize"),
             ("Show", "show"),
             ("Processes", "processes"),
+            ("History", "history"),
             ("Settings", "settings"),
             ("Help", "help"),
             ("Check for Updates", "update"),
@@ -257,6 +294,7 @@ pub fn create_widget(app: &Application) -> AppState {
                     "minimize" => hide_window(&state_for_button),
                     "show" => show_window(&state_for_button),
                     "processes" => open_processes(&state_for_button),
+                    "history" => open_history(&state_for_button),
                     "settings" => open_settings(&state_for_button),
                     "help" => show_help(&state_for_button),
                     "update" => open_update(&state_for_button),
@@ -699,11 +737,17 @@ struct ProcessInfo {
     safe_to_kill: bool,
 }
 
+/// The programs asked to close, by PID, and when.
+type AskedToClose = Rc<RefCell<HashMap<u32, Instant>>>;
+
+/// After this long, a program that is still open can be asked again. It may
+/// have asked about unsaved work, and the answer may have been to stay open.
+const TIME_TO_CLOSE: Duration = Duration::from_secs(10);
+
 struct RowData {
     pid: Option<u32>,
     name: String,
     safe: bool,
-    terminating: bool,
 }
 
 struct ProcessRow {
@@ -714,6 +758,30 @@ struct ProcessRow {
     state: Label,
     button: gtk4::Button,
     data: Rc<RefCell<RowData>>,
+}
+
+/// Opens the graphs of the last few minutes.
+fn open_history(state: &AppState) {
+    if let Some(view) = state.history_view.borrow().as_ref() {
+        view.window.present();
+        return;
+    }
+
+    let view = HistoryView::new(Rc::clone(&state.history), Rc::clone(&state.settings));
+    view.window.add_css_class("sparky");
+    if let Some(app) = state.window.application() {
+        view.window.set_application(Some(&app));
+    }
+    attach_font_shortcuts(&view.window, state);
+
+    let slot = Rc::clone(&state.history_view);
+    view.window.connect_close_request(move |_| {
+        *slot.borrow_mut() = None;
+        glib::Propagation::Proceed
+    });
+
+    view.window.present();
+    *state.history_view.borrow_mut() = Some(view);
 }
 
 fn open_processes(state: &AppState) {
@@ -840,6 +908,7 @@ fn open_processes(state: &AppState) {
     let list = ListBox::new();
     list.set_selection_mode(SelectionMode::None);
 
+    let asked = AskedToClose::default();
     let rows: Rc<RefCell<Vec<ProcessRow>>> = Rc::new(RefCell::new(Vec::new()));
     let pointer = EventControllerMotion::new();
     list.add_controller(pointer.clone());
@@ -857,7 +926,7 @@ fn open_processes(state: &AppState) {
 
     win.set_child(Some(&outer));
 
-    update_process_rows(&list, &status, &mut rows.borrow_mut(), &summary, false);
+    update_process_rows(&list, &status, &asked, &mut rows.borrow_mut(), &summary, false);
 
     let alive = Rc::new(Cell::new(true));
     let rows_for_timer = Rc::clone(&rows);
@@ -871,6 +940,7 @@ fn open_processes(state: &AppState) {
         update_process_rows(
             &list,
             &status,
+            &asked,
             &mut rows_for_timer.borrow_mut(),
             &summary_for_timer,
             pointer.contains_pointer(),
@@ -890,7 +960,7 @@ fn open_processes(state: &AppState) {
     win.present();
 }
 
-fn build_process_row(list: &ListBox, status: &Label) -> ProcessRow {
+fn build_process_row(list: &ListBox, status: &Label, asked: &AskedToClose) -> ProcessRow {
     let row = ListBoxRow::new();
     let hbox = GtkBox::new(Orientation::Horizontal, 12);
     hbox.set_margin_top(6);
@@ -934,80 +1004,56 @@ fn build_process_row(list: &ListBox, status: &Label) -> ProcessRow {
         pid: None,
         name: String::new(),
         safe: false,
-        terminating: false,
     }));
 
     {
         let data_for_click = Rc::clone(&data);
         let status_for_click = status.clone();
-        let weak_button = button.downgrade();
+        let asked = Rc::clone(asked);
 
-        button.connect_clicked(move |_| {
+        button.connect_clicked(move |button| {
             let (pid, name) = {
-                let mut d = data_for_click.borrow_mut();
-                if !d.safe || d.terminating {
-                    return;
-                }
-                let Some(pid) = d.pid else {
+                let d = data_for_click.borrow();
+                let Some(pid) = d.pid.filter(|_| d.safe) else {
                     return;
                 };
-                d.terminating = true;
                 (pid, d.name.clone())
             };
 
-            if let Some(btn) = weak_button.upgrade() {
-                btn.set_label("Terminating…");
-                btn.set_sensitive(false);
-            }
-
-            let result = Command::new("kill")
-                .arg("-TERM")
-                .arg(pid.to_string())
-                .status();
-
-            match result {
-                Ok(exit_status) if exit_status.success() => {
-                    status_for_click.set_text(&format!(
-                        "Asked {name} (PID {pid}) to close. It should exit shortly. If it doesn't, it may be ignoring the request."
-                    ));
+            // The rows can change places and the program can close while the
+            // question is open, so remember which program it was about.
+            let Some(started) = read_start_time(pid) else {
+                status_for_click.set_text(&format!("{name} (PID {pid}) has already closed."));
+                return;
+            };
+            let data = Rc::clone(&data_for_click);
+            let status = status_for_click.clone();
+            let asked = Rc::clone(&asked);
+            let weak_button = button.downgrade();
+            let parent = button.root().and_downcast::<Window>();
+            confirm_close(parent.as_ref(), &name.clone(), pid, move || {
+                if read_start_time(pid) != Some(started) {
+                    status.set_text(&format!("{name} (PID {pid}) has already closed."));
+                    return;
                 }
-                Ok(exit_status) => {
-                    let code = exit_status
-                        .code()
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "unknown".to_string());
-                    status_for_click.set_text(&format!(
-                        "Could not stop {name} (PID {pid}): kill exited with code {code}."
-                    ));
-
-                    let safe = {
-                        let mut d = data_for_click.borrow_mut();
-                        d.terminating = false;
-                        d.safe
-                    };
-
-                    if let Some(btn) = weak_button.upgrade() {
-                        btn.set_label(if safe { "Safe To Kill" } else { "Don't Kill" });
-                        btn.set_sensitive(safe);
+                match ask_to_close(pid) {
+                    Ok(()) => {
+                        asked.borrow_mut().insert(pid, Instant::now());
+                        if data.borrow().pid == Some(pid) {
+                            if let Some(button) = weak_button.upgrade() {
+                                button.set_label("Terminating…");
+                                button.set_sensitive(false);
+                            }
+                        }
+                        status.set_text(&format!(
+                            "Asked {name} (PID {pid}) to close. It should exit shortly. If it doesn't, it may be ignoring the request."
+                        ));
+                    }
+                    Err(problem) => {
+                        status.set_text(&format!("Could not stop {name} (PID {pid}): {problem}."));
                     }
                 }
-                Err(err) => {
-                    status_for_click.set_text(&format!(
-                        "Could not stop {name} (PID {pid}): {err}."
-                    ));
-
-                    let safe = {
-                        let mut d = data_for_click.borrow_mut();
-                        d.terminating = false;
-                        d.safe
-                    };
-
-                    if let Some(btn) = weak_button.upgrade() {
-                        btn.set_label(if safe { "Safe To Kill" } else { "Don't Kill" });
-                        btn.set_sensitive(safe);
-                    }
-                }
-            }
+            });
         });
     }
 
@@ -1029,14 +1075,107 @@ fn build_process_row(list: &ListBox, status: &Label) -> ProcessRow {
     }
 }
 
+/// Asks the user to confirm before a program is closed. Cancel is the default.
+fn confirm_close(parent: Option<&Window>, name: &str, pid: u32, on_confirm: impl Fn() + 'static) {
+    let win = Window::builder()
+        .title("Close this program?")
+        .modal(true)
+        .resizable(false)
+        .destroy_with_parent(true)
+        .build();
+    win.set_transient_for(parent);
+
+    let container = GtkBox::new(Orientation::Vertical, 14);
+    container.set_margin_top(14);
+    container.set_margin_bottom(14);
+    container.set_margin_start(14);
+    container.set_margin_end(14);
+
+    let message = Label::new(Some(&format!(
+        "Close {name} (PID {pid})?\n\nAnything you haven't saved in it may be lost."
+    )));
+    message.set_wrap(true);
+    message.set_max_width_chars(48);
+    message.set_xalign(0.0);
+    message.set_halign(Align::Start);
+    container.append(&message);
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(Align::End);
+    let cancel = gtk4::Button::with_label("Cancel");
+    let close = gtk4::Button::with_label("Close Program");
+    close.add_css_class("destructive-action");
+    buttons.append(&cancel);
+    buttons.append(&close);
+    container.append(&buttons);
+    win.set_child(Some(&container));
+
+    {
+        let win = win.downgrade();
+        cancel.connect_clicked(move |_| {
+            if let Some(win) = win.upgrade() {
+                win.close();
+            }
+        });
+    }
+    {
+        let win = win.downgrade();
+        close.connect_clicked(move |_| {
+            if let Some(win) = win.upgrade() {
+                win.close();
+                on_confirm();
+            }
+        });
+    }
+
+    let keys = EventControllerKey::new();
+    {
+        let win = win.downgrade();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key != gtk4::gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(win) = win.upgrade() {
+                win.close();
+            }
+            glib::Propagation::Stop
+        });
+    }
+    win.add_controller(keys);
+
+    cancel.grab_focus();
+    win.present();
+}
+
+/// Sends the polite signal that asks a program to close.
+fn ask_to_close(pid: u32) -> Result<(), String> {
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()
+        .map_err(|err| err.to_string())?;
+    if status.success() {
+        return Ok(());
+    }
+    let code = status
+        .code()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    Err(format!("kill exited with code {code}"))
+}
+
 fn update_process_rows(
     list: &ListBox,
     status: &Label,
+    asked: &AskedToClose,
     rows: &mut Vec<ProcessRow>,
     summary: &Label,
     keep_order: bool,
 ) {
     let mut procs = read_processes();
+    asked.borrow_mut().retain(|pid, when| {
+        when.elapsed() < TIME_TO_CLOSE && procs.iter().any(|p| p.pid == *pid)
+    });
     let count = format!(
         "Showing {} processes, highest memory use first. Updates every 2 seconds.",
         procs.len()
@@ -1053,7 +1192,7 @@ fn update_process_rows(
         for (row, pid) in rows.iter().zip(shown) {
             let Some(pid) = pid else { continue };
             match by_pid.remove(&pid) {
-                Some(p) => show_process(row, &p),
+                Some(p) => show_process(row, &p, asked.borrow().contains_key(&pid)),
                 None => {
                     row.data.borrow_mut().safe = false;
                     row.state.set_text("Closed");
@@ -1066,26 +1205,25 @@ fn update_process_rows(
     }
 
     while rows.len() < procs.len() {
-        rows.push(build_process_row(list, status));
+        rows.push(build_process_row(list, status, asked));
     }
     for (i, row) in rows.iter().enumerate() {
         match procs.get(i) {
             Some(p) => {
-                show_process(row, p);
+                show_process(row, p, asked.borrow().contains_key(&p.pid));
                 row.row.set_visible(true);
             }
             None => {
                 let mut d = row.data.borrow_mut();
                 d.pid = None;
                 d.safe = false;
-                d.terminating = false;
                 row.row.set_visible(false);
             }
         }
     }
 }
 
-fn show_process(pr: &ProcessRow, p: &ProcessInfo) {
+fn show_process(pr: &ProcessRow, p: &ProcessInfo, terminating: bool) {
     let display_name = match &p.process_type {
         Some(t) => format!("{} ({})", p.name, t),
         None => p.name.clone(),
@@ -1103,16 +1241,12 @@ fn show_process(pr: &ProcessRow, p: &ProcessInfo) {
     let (status_short, status_expl) = state_label(p.state);
     pr.state.set_text(status_short);
 
-    let terminating = {
+    {
         let mut d = pr.data.borrow_mut();
-        if d.pid != Some(p.pid) {
-            d.terminating = false;
-        }
         d.pid = Some(p.pid);
         d.name = display_name.clone();
         d.safe = p.safe_to_kill;
-        d.terminating
-    };
+    }
 
     if terminating {
         pr.button.set_label("Terminating…");
@@ -1422,6 +1556,13 @@ fn read_ppid(pid: u32) -> Option<u32> {
     let mut parts = rest.split_whitespace();
     let _state = parts.next()?;
     parts.next()?.parse::<u32>().ok()
+}
+
+/// When a process started. Linux reuses PIDs, so this tells two apart.
+fn read_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
+    rest.split_whitespace().nth(19)?.parse().ok()
 }
 
 fn is_critical_process(name: &str) -> bool {
@@ -1902,6 +2043,9 @@ fn apply_colors(
          window.sparky button:hover, popover.sparky button:hover {{\n\
              background-image: none;\n\
              background-color: {fg}; color: {bg};\n\
+         }}\n\
+         window.sparky button:hover label, popover.sparky button:hover label {{\n\
+             color: {bg};\n\
          }}\n\
          window.sparky button:disabled {{\n\
              background-image: none;\n\
