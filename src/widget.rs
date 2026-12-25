@@ -11,7 +11,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     AboutDialog, Align, Application, ApplicationWindow, Box as GtkBox, CheckButton, ColorButton,
-    CssProvider, EventControllerKey, EventControllerMotion, Expander, GestureClick, Label, ListBox, ListBoxRow,
+    CssProvider, EventControllerKey, EventControllerMotion, Expander, GestureClick, GestureDrag, Label, ListBox, ListBoxRow,
     Orientation, PolicyType, ScrolledWindow, SelectionMode, SpinButton, Window,
 };
 use tray_icon::{
@@ -27,6 +27,7 @@ use x11rb::protocol::xproto::{
 use crate::monitor::{refresh_interval, Monitor};
 use crate::sensors;
 use crate::settings::Settings;
+use crate::update;
 
 
 const DONATE_URL: &str = "https://ko-fi.com/futureflow";
@@ -45,7 +46,7 @@ const HELP_TEXT: &str = concat!(
     "\n",
     "TRAY ICON\n",
     "• Left-click the tray icon to show or hide the widget. If another window covers it, the click brings it to the front.\n",
-    "• Right-click the tray icon for Show / Hide, Settings, Help, About, Donate, and Quit.\n",
+    "• Right-click the tray icon for Show / Hide, Settings, Help, Check for Updates, About, Donate, and Quit.\n",
     "\n",
     "RIGHT-CLICK MENU ON THE WIDGET\n",
     "• Minimize — hides the widget (keeps its position in memory).\n",
@@ -53,6 +54,7 @@ const HELP_TEXT: &str = concat!(
     "• Processes — opens the Processes window.\n",
     "• Settings — opens the color settings window.\n",
     "• Help — opens this help window.\n",
+    "• Check for Updates — looks on GitHub for a newer version. If there is one, you can install it from there. You need your password to install it.\n",
     "• About — shows version and description.\n",
     "• Donate — opens the Ko-fi page in your web browser.\n",
     "• Quit — closes Sparky Monitor.\n",
@@ -63,7 +65,7 @@ const HELP_TEXT: &str = concat!(
     "• While the mouse pointer is over the list, the rows stay in place so nothing moves under your click. Move the pointer away to sort the list again.\n",
     "• The Help expander explains how to read the window; click it to collapse or expand.\n",
     "• Columns: Process, Memory (RAM), Status, Action.\n",
-    "• Each process row shows a plain-English description, PID, and owner under its name.\n",
+    "• Each process row shows its PID, owner, and a plain-English description under its name.\n",
     "• Hover over column titles or rows for plain-English explanations.\n",
     "• Browser sub-processes show their role in parentheses: chrome (renderer), chrome (GPU), chrome (utility), firefox (content #42), firefox (main). True tab titles are not available from the kernel — check your browser's built-in task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before killing browser rows.\n",
     "• Status meanings: Running (using CPU), Sleeping (waiting), Waiting for disk (I/O), Stopped (paused), Zombie (finished but not cleaned up), Idle (kernel thread), Dead (exiting).\n",
@@ -104,20 +106,21 @@ const HELP_TEXT: &str = concat!(
     "• Sparky Monitor never kills Don't Kill processes.\n",
     "• Killing a process is permanent for that running instance; unsaved work may be lost. Use Safe To Kill only when you recognize the app and want it closed.\n",
     "• If a process ignores the polite signal, it may remain running; Sparky Monitor does not force-kill (SIGKILL) to avoid data loss.\n",
-    "• System temperature may show N/A if your hardware does not expose a readable CPU sensor.\n"
+    "• If no CPU sensor is found, the widget shows another sensor with its name in parentheses, such as Temperature (nvme). It shows N/A if there is no readable sensor.\n"
 );
 
 #[derive(Clone)]
-struct AppState {
+pub struct AppState {
     window: ApplicationWindow,
     css_provider: CssProvider,
     settings: Rc<RefCell<Settings>>,
     settings_window: Rc<RefCell<Option<Window>>>,
+    update_window: Rc<RefCell<Option<Window>>>,
     processes_window: Rc<RefCell<Option<Window>>>,
     shown: Rc<Cell<bool>>,
 }
 
-pub fn create_widget(app: &Application) {
+pub fn create_widget(app: &Application) -> AppState {
     let settings_rc = Rc::new(RefCell::new(Settings::load()));
 
     let css_provider = CssProvider::new();
@@ -184,8 +187,11 @@ pub fn create_widget(app: &Application) {
         cpu_label.set_text(&format!("CPU: {:.1}%", monitor.cpu_usage()));
         memory_label.set_text(&format!("RAM: {}", monitor.memory_display()));
 
-        let temperature_text = sensors::cpu_temperature()
-            .map(|value| format!("Temperature: {value:.1} °C"))
+        let temperature_text = sensors::read_temperature()
+            .map(|reading| match reading.other_sensor {
+                None => format!("Temperature: {:.1} °C", reading.celsius),
+                Some(name) => format!("Temperature ({name}): {:.1} °C", reading.celsius),
+            })
             .unwrap_or_else(|| "Temperature: N/A".to_string());
 
         temperature_label.set_text(&temperature_text);
@@ -198,6 +204,7 @@ pub fn create_widget(app: &Application) {
         css_provider: css_provider.clone(),
         settings: Rc::clone(&settings_rc),
         settings_window: Rc::new(RefCell::new(None)),
+        update_window: Rc::new(RefCell::new(None)),
         processes_window: Rc::new(RefCell::new(None)),
         shown: Rc::new(Cell::new(true)),
     };
@@ -232,6 +239,7 @@ pub fn create_widget(app: &Application) {
             ("Processes", "processes"),
             ("Settings", "settings"),
             ("Help", "help"),
+            ("Check for Updates", "update"),
             ("About", "about"),
             ("♥ Donate", "donate"),
             ("Quit", "quit"),
@@ -248,6 +256,7 @@ pub fn create_widget(app: &Application) {
                     "processes" => open_processes(&state_for_button),
                     "settings" => open_settings(&state_for_button),
                     "help" => show_help(&state_for_button),
+                    "update" => open_update(&state_for_button),
                     "about" => show_about(&state_for_button.window),
                     "donate" => open_donate_page(),
                     "quit" => {
@@ -265,14 +274,65 @@ pub fn create_widget(app: &Application) {
         }
 
         popover.set_child(Some(&menu));
+        // Beside the widget, the menu can slide up or down to stay on screen.
+        // Above or below it, the menu doesn't open at all if it is too tall.
+        popover.set_position(gtk4::PositionType::Right);
         popover.set_parent(&window_for_menu);
         popover.popup();
     });
 
-    setup_tray(state);
+    attach_drag_to_move(&window);
+
+    // Closing the widget itself quits the app, even if other windows are open.
+    window.connect_close_request(|win| {
+        if let Some(app) = win.application() {
+            app.quit();
+        }
+        glib::Propagation::Proceed
+    });
+
+    setup_tray(state.clone());
 
     window.add_controller(click);
     window.present();
+
+    state
+}
+
+/// Lets the user move the borderless widget by dragging it with the left button.
+fn attach_drag_to_move(window: &ApplicationWindow) {
+    const DRAG_THRESHOLD: f64 = 4.0;
+
+    let drag = GestureDrag::new();
+    drag.set_button(1);
+
+    let weak_window = window.downgrade();
+    drag.connect_drag_update(move |gesture, dx, dy| {
+        if dx.hypot(dy) < DRAG_THRESHOLD {
+            return;
+        }
+        let Some(window) = weak_window.upgrade() else {
+            return;
+        };
+        let Some((x, y)) = gesture.start_point() else {
+            return;
+        };
+        let Some(device) = gesture.device() else {
+            return;
+        };
+        let Some(toplevel) = window
+            .surface()
+            .and_then(|surface| surface.downcast::<gtk4::gdk::Toplevel>().ok())
+        else {
+            return;
+        };
+
+        // The window manager takes over the move from here.
+        toplevel.begin_move(&device, 1, x, y, gesture.current_event_time());
+        gesture.set_state(gtk4::EventSequenceState::Denied);
+    });
+
+    window.add_controller(drag);
 }
 
 /// Asks the window manager to keep the widget above other windows (or stop).
@@ -547,7 +607,7 @@ fn hide_window(state: &AppState) {
     state.shown.set(false);
 }
 
-fn show_window(state: &AppState) {
+pub fn show_window(state: &AppState) {
     state.window.present();
     if let Some(xid) = window_xid(&state.window) {
         let _ = activate_window(xid);
@@ -637,7 +697,7 @@ fn open_processes(state: &AppState) {
         "What is this window?\n\
          Every app and background service on your computer is a \"process\". \
          This list shows all of them, with the ones using the most memory first. The rows stay in place while your mouse pointer is over the list.\n\
-         Each row includes a plain-English description, PID, and owner under the process name. \
+         Each row includes the PID, owner, and a plain-English description under the process name. \
          Browser sub-processes show their role in parentheses, e.g. chrome (renderer) or firefox (content #42), \
          with a reminder to check your browser's own task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before closing them. \
          Hover over any column title or row for more details. \
@@ -690,7 +750,7 @@ fn open_processes(state: &AppState) {
     col_proc.set_hexpand(true);
     col_proc.set_xalign(0.0);
     col_proc.set_tooltip_text(Some(
-        "The program's name, with its browser sub-process role in parentheses when applicable, followed by a plain-English description, PID, and owner. Hover over a row to see the full command line and details.",
+        "The program's name, with its browser sub-process role in parentheses when applicable, followed by the PID, owner, and a plain-English description. Hover over a row to see the full command line and details.",
     ));
 
     let col_mem = Label::new(Some("Memory (RAM)"));
@@ -977,9 +1037,10 @@ fn show_process(pr: &ProcessRow, p: &ProcessInfo) {
         None => p.name.clone(),
     };
     pr.name.set_text(&display_name);
+    // The description comes last because long ones are cut off at the end.
     pr.desc.set_text(&format!(
-        "{} · PID {} · {}",
-        p.description, p.pid, p.owner
+        "PID {} · {} · {}",
+        p.pid, p.owner, p.description
     ));
 
     let mem_text = format_kb(p.rss_kb);
@@ -1574,6 +1635,163 @@ fn open_settings(state: &AppState) {
     win.present();
 }
 
+/// Checks for a newer version and offers to install it.
+fn open_update(state: &AppState) {
+    if let Some(win) = state.update_window.borrow().as_ref() {
+        win.present();
+        return;
+    }
+
+    let win = Window::builder()
+        .title("Sparky Monitor Update")
+        .default_width(380)
+        .resizable(false)
+        .build();
+
+    if let Some(app) = state.window.application() {
+        win.set_application(Some(&app));
+    }
+    if state.shown.get() {
+        win.set_transient_for(Some(&state.window));
+    }
+
+    let container = GtkBox::new(Orientation::Vertical, 14);
+    container.set_margin_top(14);
+    container.set_margin_bottom(14);
+    container.set_margin_start(14);
+    container.set_margin_end(14);
+
+    let message = Label::new(Some("Checking for a newer version…"));
+    message.set_wrap(true);
+    message.set_max_width_chars(48);
+    message.set_xalign(0.0);
+    message.set_halign(Align::Start);
+    message.set_selectable(true);
+    message.set_can_focus(false);
+    container.append(&message);
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(Align::End);
+    let action = gtk4::Button::with_label("Update Now");
+    action.set_visible(false);
+    let close = gtk4::Button::with_label("Close");
+    buttons.append(&action);
+    buttons.append(&close);
+    container.append(&buttons);
+    win.set_child(Some(&container));
+
+    {
+        let win = win.clone();
+        close.connect_clicked(move |_| win.close());
+    }
+
+    // The window stays open while an update is being installed, so the result
+    // isn't missed.
+    let installing = Rc::new(Cell::new(false));
+    {
+        let slot = Rc::clone(&state.update_window);
+        let installing = Rc::clone(&installing);
+        win.connect_close_request(move |_| {
+            if installing.get() {
+                return glib::Propagation::Stop;
+            }
+            *slot.borrow_mut() = None;
+            glib::Propagation::Proceed
+        });
+    }
+
+    *state.update_window.borrow_mut() = Some(win.clone());
+    win.present();
+
+    let app = state.window.application();
+    glib::spawn_future_local(async move {
+        let current = env!("CARGO_PKG_VERSION");
+        let update = match run_in_background(update::check).await {
+            Ok(Some(update)) => update,
+            Ok(None) => {
+                message.set_text(&format!("You have the newest version ({current})."));
+                return;
+            }
+            Err(problem) => {
+                message.set_text(&format!(
+                    "{problem}\n\nYou have version {current}. Releases are listed at {}",
+                    update::RELEASES_URL
+                ));
+                return;
+            }
+        };
+
+        let version = update.version;
+        message.set_text(&format!(
+            "Version {version} is available. You have {current}.\n\n\
+             Updating downloads it from GitHub and asks for your password to install it. \
+             Your settings are kept."
+        ));
+        action.set_visible(true);
+
+        let updated = Rc::new(Cell::new(false));
+        action.connect_clicked(move |action| {
+            if updated.get() {
+                update::request_restart();
+                if let Some(app) = &app {
+                    app.quit();
+                }
+                return;
+            }
+
+            action.set_sensitive(false);
+            close.set_sensitive(false);
+            installing.set(true);
+            message.set_text(&format!("Downloading version {version}…"));
+
+            let update = update.clone();
+            let action = action.clone();
+            let close = close.clone();
+            let message = message.clone();
+            let installing = Rc::clone(&installing);
+            let updated = Rc::clone(&updated);
+            glib::spawn_future_local(async move {
+                let result = match run_in_background(move || update::download(&update)).await {
+                    Ok(deb) => {
+                        message.set_text(&format!(
+                            "Installing version {version}…\n\nEnter your password if you are asked for it."
+                        ));
+                        run_in_background(move || update::install(&deb)).await
+                    }
+                    Err(problem) => Err(problem),
+                };
+
+                match result {
+                    Ok(()) => {
+                        updated.set(true);
+                        action.set_label("Restart Now");
+                        close.set_label("Later");
+                        message.set_text(&format!(
+                            "Version {version} is installed. Restart Sparky Monitor to use it."
+                        ));
+                    }
+                    Err(problem) => {
+                        action.set_label("Try Again");
+                        message.set_text(&problem);
+                    }
+                }
+                installing.set(false);
+                action.set_sensitive(true);
+                close.set_sensitive(true);
+            });
+        });
+    });
+}
+
+/// Runs slow work without freezing the windows.
+async fn run_in_background<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    gtk4::gio::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|_| Err("Something went wrong in Sparky Monitor.".to_string()))
+}
+
 fn color_row<F>(label: &str, initial_hex: &str, on_change: F) -> GtkBox
 where
     F: Fn(String) + 'static,
@@ -1651,6 +1869,7 @@ fn setup_tray(state: AppState) {
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id("settings", "Settings", true, None));
     let _ = menu.append(&MenuItem::with_id("help", "Help", true, None));
+    let _ = menu.append(&MenuItem::with_id("update", "Check for Updates", true, None));
     let _ = menu.append(&MenuItem::with_id("about", "About", true, None));
     let _ = menu.append(&MenuItem::with_id("donate", "♥ Donate", true, None));
     let _ = menu.append(&PredefinedMenuItem::separator());
@@ -1679,6 +1898,7 @@ fn setup_tray(state: AppState) {
                 "show" => toggle_window(&state),
                 "settings" => open_settings(&state),
                 "help" => show_help(&state),
+                "update" => open_update(&state),
                 "about" => show_about(&state.window),
                 "donate" => open_donate_page(),
                 "quit" => {
@@ -1798,19 +2018,10 @@ fn show_about(window: &ApplicationWindow) {
 }
 
 fn hex_to_rgba(hex: &str) -> RGBA {
-    let hex = hex.trim_start_matches('#');
-    let parse = |s: &str| u8::from_str_radix(s, 16).unwrap_or(0);
-    if hex.len() >= 6 {
-        let r = parse(&hex[0..2]);
-        let g = parse(&hex[2..4]);
-        let b = parse(&hex[4..6]);
-        RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
-    } else {
-        RGBA::new(0.0, 0.0, 0.0, 1.0)
-    }
+    RGBA::parse(hex).unwrap_or(RGBA::BLACK)
 }
 
-fn rgba_to_hex(rgba: &RGBA) -> String {
+pub fn rgba_to_hex(rgba: &RGBA) -> String {
     format!(
         "#{:02x}{:02x}{:02x}",
         (rgba.red() * 255.0).round() as u8,

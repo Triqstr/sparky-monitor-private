@@ -1,6 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
 
+use gtk4::gdk::RGBA;
+
+use crate::widget::rgba_to_hex;
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub bg_color: String,
@@ -42,9 +46,13 @@ impl Settings {
             for line in contents.lines() {
                 let line = line.trim();
                 if let Some(v) = line.strip_prefix("bg_color=") {
-                    settings.bg_color = v.trim().to_string();
+                    if let Some(color) = parse_color(v) {
+                        settings.bg_color = color;
+                    }
                 } else if let Some(v) = line.strip_prefix("fg_color=") {
-                    settings.fg_color = v.trim().to_string();
+                    if let Some(color) = parse_color(v) {
+                        settings.fg_color = color;
+                    }
                 } else if let Some(v) = line.strip_prefix("font_size=") {
                     if let Ok(n) = v.trim().parse::<u32>() {
                         settings.font_size = n.clamp(6, 36);
@@ -81,6 +89,16 @@ impl Settings {
             eprintln!("Sparky Monitor: failed to write settings: {err}");
         }
     }
+}
+
+/// Reads a color typed in the settings file. Returns None if it isn't a valid
+/// color, so the default is kept.
+fn parse_color(value: &str) -> Option<String> {
+    let value = value.trim();
+    RGBA::parse(value)
+        .or_else(|_| RGBA::parse(format!("#{value}")))
+        .ok()
+        .map(|color| rgba_to_hex(&color))
 }
 
 fn home_dir() -> PathBuf {

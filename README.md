@@ -2,10 +2,11 @@
 
 A small system monitor for the Linux desktop. It shows CPU use, memory and temperature in a little window you can put anywhere.
 
-- **Live readings**, updated every 2 seconds. Temperature shows N/A if your computer has no sensor it can read.
+- **Live readings**, updated every 2 seconds. If no CPU temperature is found, it shows another sensor and names it, or N/A if there is none.
 - **Tray icon:** click it to show or hide the monitor.
 - **Processes window:** every running program, highest memory use first, with plain explanations. You can ask your own programs to close; it never forces them.
 - **Settings:** colors, text size, and always on top (X11 only).
+- **Updates:** right-click the monitor and choose Check for Updates.
 - **Built-in help:** right-click the monitor and choose Help.
 
 ## Install
@@ -13,6 +14,10 @@ A small system monitor for the Linux desktop. It shows CPU use, memory and tempe
 Download the `.deb` from the [Releases page](https://github.com/Triqstr/sparky-monitor/releases), then run:
 
     sudo apt install ./sparky-monitor_*_amd64.deb
+
+## Update
+
+From version 0.3.0 on, right-click the monitor and choose **Check for Updates**. If there is a newer version, the app downloads it from the Releases page and asks for your password to install it. It only checks when you ask it to. If you have an older version, install the new one by hand once, as above.
 
 ## Build from source
 
