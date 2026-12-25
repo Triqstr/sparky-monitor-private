@@ -1,6 +1,6 @@
 # Sparky Monitor
 
-A small system monitor for the Linux desktop. It shows CPU use, memory and temperature in a little window you can put anywhere.
+A small system monitor for the Linux desktop. It shows CPU use, memory and temperature in a little window you can put anywhere. On X11, it opens where you left it.
 
 - **Live readings**, updated every 2 seconds. If no CPU temperature is found, it shows another sensor and names it, or N/A if there is none.
 - **Tray icon:** click it to show or hide the monitor.

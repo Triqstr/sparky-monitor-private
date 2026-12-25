@@ -1,4 +1,5 @@
 mod monitor;
+mod placement;
 mod sensors;
 mod settings;
 mod update;

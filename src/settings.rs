@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use gtk4::gdk::RGBA;
 
+use crate::placement::Position;
 use crate::widget::rgba_to_hex;
 
 #[derive(Clone, Debug)]
@@ -12,6 +13,8 @@ pub struct Settings {
     pub font_size: u32,
     pub help_font_size: u32,
     pub always_on_top: bool,
+    /// Where the user last put the widget, or None if they never moved it.
+    pub position: Option<Position>,
 }
 
 impl Default for Settings {
@@ -22,6 +25,7 @@ impl Default for Settings {
             font_size: 11,
             help_font_size: 11,
             always_on_top: false,
+            position: None,
         }
     }
 }
@@ -63,6 +67,8 @@ impl Settings {
                     }
                 } else if let Some(v) = line.strip_prefix("always_on_top=") {
                     settings.always_on_top = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("position=") {
+                    settings.position = parse_position(v);
                 }
             }
         }
@@ -77,7 +83,7 @@ impl Settings {
                 return;
             }
         }
-        let contents = format!(
+        let mut contents = format!(
             "bg_color={}\nfg_color={}\nfont_size={}\nhelp_font_size={}\nalways_on_top={}\n",
             self.bg_color,
             self.fg_color,
@@ -85,10 +91,19 @@ impl Settings {
             self.help_font_size,
             self.always_on_top
         );
+        if let Some((x, y)) = self.position {
+            contents.push_str(&format!("position={x},{y}\n"));
+        }
         if let Err(err) = fs::write(&path, contents) {
             eprintln!("Sparky Monitor: failed to write settings: {err}");
         }
     }
+}
+
+/// Reads a position such as "1200,40".
+fn parse_position(value: &str) -> Option<Position> {
+    let (x, y) = value.split_once(',')?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
 }
 
 /// Reads a color typed in the settings file. Returns None if it isn't a valid

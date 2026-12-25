@@ -25,6 +25,7 @@ use x11rb::protocol::xproto::{
 };
 
 use crate::monitor::{refresh_interval, Monitor};
+use crate::placement::{Placement, Position};
 use crate::sensors;
 use crate::settings::Settings;
 use crate::update;
@@ -40,7 +41,7 @@ const HELP_TEXT: &str = concat!(
     "\n",
     "MAIN WIDGET\n",
     "• Shows CPU %, RAM, and temperature.\n",
-    "• Drag it anywhere on the screen.\n",
+    "• Drag it anywhere on the screen. It opens in the same place next time (X11 only).\n",
     "• Right-click it to open the menu.\n",
     "• Minimize hides it to the tray without losing its position; showing it again puts it back where it was.\n",
     "\n",
@@ -100,7 +101,7 @@ const HELP_TEXT: &str = concat!(
     "Settings are stored in:\n",
     "~/.config/sparky-monitor/settings.conf\n",
     "(or $XDG_CONFIG_HOME/sparky-monitor/settings.conf if set).\n",
-    "It contains bg_color, fg_color, font_size, help_font_size, and always_on_top. You can edit it manually if you like, then restart the app.\n",
+    "It contains bg_color, fg_color, font_size, help_font_size, always_on_top, and position (once you have moved the widget). You can edit it manually if you like, then restart the app.\n",
     "\n",
     "SAFETY NOTES\n",
     "• Sparky Monitor never kills Don't Kill processes.\n",
@@ -118,6 +119,7 @@ pub struct AppState {
     update_window: Rc<RefCell<Option<Window>>>,
     processes_window: Rc<RefCell<Option<Window>>>,
     shown: Rc<Cell<bool>>,
+    placement: Rc<RefCell<Option<Placement>>>,
 }
 
 pub fn create_widget(app: &Application) -> AppState {
@@ -207,6 +209,7 @@ pub fn create_widget(app: &Application) -> AppState {
         update_window: Rc::new(RefCell::new(None)),
         processes_window: Rc::new(RefCell::new(None)),
         shown: Rc::new(Cell::new(true)),
+        placement: Rc::new(RefCell::new(None)),
     };
 
     // Apply always-on-top after the window is mapped. The WM ignores
@@ -284,7 +287,9 @@ pub fn create_widget(app: &Application) -> AppState {
     attach_drag_to_move(&window);
 
     // Closing the widget itself quits the app, even if other windows are open.
-    window.connect_close_request(|win| {
+    let state_for_close = state.clone();
+    window.connect_close_request(move |win| {
+        remember_position_before_closing(&state_for_close);
         if let Some(app) = win.application() {
             app.quit();
         }
@@ -296,7 +301,56 @@ pub fn create_widget(app: &Application) -> AppState {
     window.add_controller(click);
     window.present();
 
+    keep_position(&state);
+    let state_for_shutdown = state.clone();
+    app.connect_shutdown(move |_| remember_position_before_closing(&state_for_shutdown));
+
     state
+}
+
+/// Puts the widget back where the user last left it, and remembers it when
+/// they move it.
+fn keep_position(state: &AppState) {
+    let Some(placement) = window_xid(&state.window).and_then(|xid| Placement::new(xid).ok()) else {
+        return;
+    };
+    *state.placement.borrow_mut() = Some(placement);
+
+    let state = state.clone();
+    let mut ticks = 0u32;
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let mut slot = state.placement.borrow_mut();
+        let Some(placement) = slot.as_mut() else {
+            return glib::ControlFlow::Break;
+        };
+
+        // Look often while the widget is being put back, otherwise twice a
+        // second.
+        ticks = ticks.wrapping_add(1);
+        if placement.is_settling() || ticks % 5 == 1 {
+            let saved = state.settings.borrow().position;
+            if let Ok(Some(position)) = placement.check(saved) {
+                save_position(&state, position);
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+fn remember_position_before_closing(state: &AppState) {
+    if let Some(placement) = state.placement.borrow_mut().as_mut() {
+        if let Ok(Some(position)) = placement.check_before_closing() {
+            save_position(state, position);
+        }
+    }
+}
+
+fn save_position(state: &AppState, position: Position) {
+    let mut settings = state.settings.borrow_mut();
+    if settings.position != Some(position) {
+        settings.position = Some(position);
+        settings.save();
+    }
 }
 
 /// Lets the user move the borderless widget by dragging it with the left button.
