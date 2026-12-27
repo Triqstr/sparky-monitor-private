@@ -66,6 +66,7 @@ const HELP_TEXT: &str = concat!(
     "• Opens maximized as a standard window with minimize, maximize, and restore controls.\n",
     "• Shows every running program and background service, highest memory use first, and updates every 2 seconds. Parts of the Linux kernel itself are left out.\n",
     "• While the mouse pointer is over the list, the rows stay in place so nothing moves under your click. Move the pointer away to sort the list again.\n",
+    "• Click a process to highlight it and its Safe To Kill or Don't Kill button. The highlight stays with that process when the list is sorted again. Highlighting never closes anything.\n",
     "• The Help expander explains how to read the window; click it to collapse or expand.\n",
     "• Columns: Process, Memory (RAM), Status, Action.\n",
     "• Each process row shows its PID, owner, and a plain-English description under its name.\n",
@@ -906,7 +907,7 @@ fn open_processes(state: &AppState) {
     outer.append(&header);
 
     let list = ListBox::new();
-    list.set_selection_mode(SelectionMode::None);
+    list.set_selection_mode(SelectionMode::Single);
 
     let asked = AskedToClose::default();
     let rows: Rc<RefCell<Vec<ProcessRow>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1010,8 +1011,15 @@ fn build_process_row(list: &ListBox, status: &Label, asked: &AskedToClose) -> Pr
         let data_for_click = Rc::clone(&data);
         let status_for_click = status.clone();
         let asked = Rc::clone(asked);
+        let list = list.downgrade();
+        let row = row.downgrade();
 
         button.connect_clicked(move |button| {
+            // The button takes the click, so the row isn't highlighted by itself.
+            if let (Some(list), Some(row)) = (list.upgrade(), row.upgrade()) {
+                list.select_row(Some(&row));
+            }
+
             let (pid, name) = {
                 let d = data_for_click.borrow();
                 let Some(pid) = d.pid.filter(|_| d.safe) else {
@@ -1204,6 +1212,12 @@ fn update_process_rows(
         return;
     }
 
+    // The highlight belongs to the program, so it moves with it to its new row.
+    let highlighted = rows
+        .iter()
+        .find(|r| r.row.is_selected())
+        .and_then(|r| r.data.borrow().pid);
+
     while rows.len() < procs.len() {
         rows.push(build_process_row(list, status, asked));
     }
@@ -1221,6 +1235,11 @@ fn update_process_rows(
             }
         }
     }
+
+    let row = rows
+        .iter()
+        .find(|r| highlighted.is_some() && r.data.borrow().pid == highlighted);
+    list.select_row(row.map(|r| &r.row));
 }
 
 fn show_process(pr: &ProcessRow, p: &ProcessInfo, terminating: bool) {
@@ -2051,7 +2070,20 @@ fn apply_colors(
              background-image: none;\n\
              background-color: {bg}; color: {fg}; opacity: 0.45;\n\
              border-color: {fg};\n\
-         }}\n",
+         }}\n\
+         window.sparky list > row:selected {{\n\
+             background-color: alpha({fg}, 0.2);\n\
+             box-shadow: inset 4px 0 {fg};\n\
+         }}\n\
+         window.sparky list > row:selected button {{\n\
+             background-color: {fg}; font-weight: bold;\n\
+         }}\n\
+         window.sparky list > row:selected button label {{ color: {bg}; }}\n\
+         window.sparky list > row:selected button:disabled {{\n\
+             background-color: {bg}; opacity: 1;\n\
+             border-width: 2px; padding: 3px 9px;\n\
+         }}\n\
+         window.sparky list > row:selected button:disabled label {{ color: {fg}; }}\n",
         bg = bg_hex,
         fg = fg_hex,
         fs = font_size,
