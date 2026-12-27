@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gdk4_x11::X11Surface;
 use gtk4::gdk::{ModifierType, RGBA};
-use gtk4::glib;
+use gtk4::{gio, glib};
 use gtk4::prelude::*;
 use gtk4::{
     AboutDialog, Align, Application, ApplicationWindow, Box as GtkBox, CheckButton, ColorButton,
@@ -47,6 +47,7 @@ const HELP_TEXT: &str = concat!(
     "• Minimize hides it to the tray without losing its position; showing it again puts it back where it was.\n",
     "\n",
     "TRAY ICON\n",
+    "• The widget lives in the tray, so it has no button on the panel (X11 only). If your desktop has no tray, the panel button stays so you can always get the widget back.\n",
     "• Left-click the tray icon to show or hide the widget. If another window covers it, the click brings it to the front.\n",
     "• Right-click the tray icon for Show / Hide, Settings, Help, Check for Updates, About, Donate, and Quit.\n",
     "\n",
@@ -131,6 +132,8 @@ pub struct AppState {
     history_view: Rc<RefCell<Option<Rc<HistoryView>>>>,
     shown: Rc<Cell<bool>>,
     placement: Rc<RefCell<Option<Placement>>>,
+    /// Whether the widget has a tray icon that the user can click.
+    in_tray: Rc<Cell<bool>>,
 }
 
 pub fn create_widget(app: &Application) -> AppState {
@@ -247,6 +250,7 @@ pub fn create_widget(app: &Application) -> AppState {
         history_view,
         shown: Rc::new(Cell::new(true)),
         placement: Rc::new(RefCell::new(None)),
+        in_tray: Rc::new(Cell::new(false)),
     };
 
     // Apply always-on-top after the window is mapped. The WM ignores
@@ -257,6 +261,7 @@ pub fn create_widget(app: &Application) -> AppState {
         let state_for_map = state.clone();
         window.connect_map(move |_| {
             apply_always_on_top(&state_for_map);
+            apply_taskbar_button(&state_for_map);
         });
     }
 
@@ -455,16 +460,41 @@ fn apply_always_on_top(state: &AppState) {
     });
 }
 
+/// Leaves the widget out of the panel's window list while the tray icon is
+/// there. Without a tray, the panel button stays, because it would be the only
+/// way to bring back a minimized widget.
+fn apply_taskbar_button(state: &AppState) {
+    let state = state.clone();
+    let mut tries_left = 20;
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        tries_left -= 1;
+        let done = request_window_state(
+            &state.window,
+            b"_NET_WM_STATE_SKIP_TASKBAR",
+            state.in_tray.get(),
+        );
+        if done || tries_left == 0 {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+fn request_always_on_top(window: &ApplicationWindow, on_top: bool) -> bool {
+    request_window_state(window, b"_NET_WM_STATE_ABOVE", on_top)
+}
+
 /// Returns true when there is nothing more to do: the window manager already
 /// shows the wanted state, or this isn't X11. Otherwise sends the request.
-fn request_always_on_top(window: &ApplicationWindow, on_top: bool) -> bool {
+fn request_window_state(window: &ApplicationWindow, name: &[u8], wanted: bool) -> bool {
     let Some(surface) = window.surface() else {
         return false;
     };
     let Ok(x11_surface) = surface.downcast::<X11Surface>() else {
         return true;
     };
-    ask_window_manager(x11_surface.xid() as u32, on_top).unwrap_or(false)
+    ask_window_manager(x11_surface.xid() as u32, name, wanted).unwrap_or(false)
 }
 
 /// The widget's X11 window number, or None on Wayland.
@@ -567,22 +597,23 @@ fn is_in_plain_view(xid: u32) -> Result<bool, Box<dyn std::error::Error>> {
     Ok(true)
 }
 
-fn ask_window_manager(xid: u32, on_top: bool) -> Result<bool, Box<dyn std::error::Error>> {
+fn ask_window_manager(
+    xid: u32,
+    name: &[u8],
+    wanted: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
     let (conn, screen_num) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen_num].root;
     let state_atom = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
-    let above_atom = conn
-        .intern_atom(false, b"_NET_WM_STATE_ABOVE")?
-        .reply()?
-        .atom;
+    let wanted_atom = conn.intern_atom(false, name)?.reply()?.atom;
 
     let reply = conn
         .get_property(false, xid, state_atom, AtomEnum::ATOM, 0, 1024)?
         .reply()?;
-    let is_above = reply
+    let is_set = reply
         .value32()
-        .is_some_and(|mut atoms| atoms.any(|a| a == above_atom));
-    if is_above == on_top {
+        .is_some_and(|mut atoms| atoms.any(|a| a == wanted_atom));
+    if is_set == wanted {
         return Ok(true);
     }
 
@@ -592,7 +623,7 @@ fn ask_window_manager(xid: u32, on_top: bool) -> Result<bool, Box<dyn std::error
         32,
         xid,
         state_atom,
-        [u32::from(on_top), above_atom, 0, 1, 0],
+        [u32::from(wanted), wanted_atom, 0, 1, 0],
     );
     conn.send_event(
         false,
@@ -2117,6 +2148,7 @@ fn setup_tray(state: AppState) {
         .build()
     {
         Box::leak(Box::new(tray));
+        watch_for_tray(&state);
     }
 
     let menu_channel = MenuEvent::receiver();
@@ -2151,6 +2183,28 @@ fn setup_tray(state: AppState) {
         }
         glib::ControlFlow::Continue
     });
+}
+
+/// Keeps track of whether the desktop has a tray. At login, the tray can be
+/// ready a moment after the app starts. The icon itself needs no help: it
+/// appears by itself when the tray does.
+fn watch_for_tray(state: &AppState) {
+    let on_change = |in_tray: bool| {
+        let state = state.clone();
+        move || {
+            state.in_tray.set(in_tray);
+            apply_taskbar_button(&state);
+        }
+    };
+    let appeared = on_change(true);
+    let vanished = on_change(false);
+    gio::bus_watch_name(
+        gio::BusType::Session,
+        "org.kde.StatusNotifierWatcher",
+        gio::BusNameWatcherFlags::NONE,
+        move |_, _, _| appeared(),
+        move |_, _| vanished(),
+    );
 }
 
 fn build_tray_icon() -> Result<Icon, tray_icon::BadIcon> {

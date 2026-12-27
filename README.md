@@ -3,7 +3,7 @@
 A small system monitor for the Linux desktop. It shows CPU use, memory and temperature in a little window you can put anywhere. On X11, it opens where you left it.
 
 - **Live readings**, updated every 2 seconds. If no CPU temperature is found, it shows another sensor and names it, or N/A if there is none.
-- **Tray icon:** click it to show or hide the monitor.
+- **Tray icon:** click it to show or hide the monitor. The monitor has no button on the panel, unless your desktop has no tray (X11 only).
 - **Processes window:** every running program, highest memory use first, with plain explanations. Click one to highlight it and its button. You can ask your own programs to close; it checks with you first and never forces them.
 - **History window:** line graphs of CPU, memory and temperature for the last 5 minutes. Right-click the monitor and choose History.
 - **Settings:** colors, text size, and always on top (X11 only).
