@@ -2185,7 +2185,9 @@ fn setup_tray(state: AppState) {
     if let Ok(tray) = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_icon(icon)
-        .with_tooltip("Ward's System Monitor")
+        // XFCE shows no tooltip without a title, and the title is also used as
+        // the tooltip's heading.
+        .with_title("Ward's System Monitor")
         .build()
     {
         Box::leak(Box::new(tray));
