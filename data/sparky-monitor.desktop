@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Sparky Monitor
+Name=Ward's System Monitor
 Comment=A small desktop system monitor showing CPU, RAM, and temperature
 Exec=sparky-monitor
 Icon=sparky-monitor
