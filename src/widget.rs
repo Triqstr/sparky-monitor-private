@@ -24,6 +24,7 @@ use x11rb::protocol::xproto::{
     StackMode,
 };
 
+use crate::browser::{self, Browser, Family};
 use crate::history::{History, HistoryView, Sample};
 use crate::monitor::{refresh_interval, Monitor};
 use crate::placement::{Placement, Position};
@@ -35,10 +36,10 @@ use crate::update;
 const DONATE_URL: &str = "https://ko-fi.com/futureflow";
 
 const HELP_TEXT: &str = concat!(
-    "Sparky Monitor — Help & Feature Guide\n",
+    "Ward's System Monitor — Help & Feature Guide\n",
     "\n",
     "OVERVIEW\n",
-    "Sparky Monitor is a small desktop system monitor. The main widget shows live CPU usage, RAM usage, and CPU temperature. It refreshes automatically.\n",
+    "Ward's System Monitor is a small desktop system monitor. The main widget shows live CPU usage, RAM usage, and CPU temperature. It refreshes automatically.\n",
     "\n",
     "MAIN WIDGET\n",
     "• Shows CPU %, RAM, and temperature.\n",
@@ -61,7 +62,7 @@ const HELP_TEXT: &str = concat!(
     "• Check for Updates — looks on GitHub for a newer version. If there is one, you can install it from there. You need your password to install it.\n",
     "• About — shows version and description.\n",
     "• Donate — opens the Ko-fi page in your web browser.\n",
-    "• Quit — closes Sparky Monitor.\n",
+    "• Quit — closes Ward's System Monitor.\n",
     "\n",
     "PROCESSES WINDOW\n",
     "• Opens maximized as a standard window with minimize, maximize, and restore controls.\n",
@@ -72,10 +73,11 @@ const HELP_TEXT: &str = concat!(
     "• Columns: Process, Memory (RAM), Status, Action.\n",
     "• Each process row shows its PID, owner, and a plain-English description under its name.\n",
     "• Hover over column titles or rows for plain-English explanations.\n",
-    "• Browser sub-processes show their role in parentheses: chrome (renderer), chrome (GPU), chrome (utility), firefox (content #42), firefox (main). True tab titles are not available from the kernel — check your browser's built-in task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before killing browser rows.\n",
+    "• Browser sub-processes show their role in parentheses: chrome (renderer), chrome (GPU), chrome (utility), Isolated Web Co (content #42), firefox (main).\n",
+    "• Click an underlined PID to find out which tab it is. Linux doesn't know, but your browser does: the click brings the browser to the front and opens its own list of tabs with their PIDs (X11 only). Find the same PID there and double-click the tab to open it. If the lines jump around in Brave or Chrome, click the Process ID heading: that sorts them by PID, so they stay in place. One process can hold several tabs, and closing it stops them all.\n",
     "• Status meanings: Running (using CPU), Sleeping (waiting), Waiting for disk (I/O), Stopped (paused), Zombie (finished but not cleaned up), Idle (kernel thread), Dead (exiting).\n",
     "• Safe To Kill — the process belongs to you and is not a critical system or desktop process. Clicking asks you to confirm, then sends a polite termination signal (SIGTERM). Most apps close cleanly; some may ask to save work.\n",
-    "• Don't Kill — Sparky Monitor will not touch this process. This includes system processes, root-owned processes, kernel threads, your desktop session, this app itself, and its parent chain (terminal/shell).\n",
+    "• Don't Kill — Ward's System Monitor will not touch this process. This includes system processes, root-owned processes, kernel threads, your desktop session, this app itself, and its parent chain (terminal/shell).\n",
     "• The Action button is disabled for Don't Kill processes to prevent accidents.\n",
     "• After you confirm, the button shows Terminating… If the process is still open after 10 seconds, you can ask it again.\n",
     "• The status line near the top reports the result of the last action.\n",
@@ -85,7 +87,7 @@ const HELP_TEXT: &str = concat!(
     "HISTORY WINDOW\n",
     "• Shows CPU, memory, and temperature as line graphs for the last 5 minutes, using your colors.\n",
     "• Point at a graph to see the readings at that moment.\n",
-    "• Sparky Monitor remembers these readings while it is running, even if this window is closed. They are not saved to a file.\n",
+    "• Ward's System Monitor remembers these readings while it is running, even if this window is closed. They are not saved to a file.\n",
     "• A gap in a line means there was no reading.\n",
     "\n",
     "SETTINGS WINDOW\n",
@@ -114,9 +116,9 @@ const HELP_TEXT: &str = concat!(
     "It contains bg_color, fg_color, font_size, help_font_size, always_on_top, and position (once you have moved the widget). You can edit it manually if you like, then restart the app.\n",
     "\n",
     "SAFETY NOTES\n",
-    "• Sparky Monitor never kills Don't Kill processes.\n",
+    "• Ward's System Monitor never kills Don't Kill processes.\n",
     "• Killing a process is permanent for that running instance; unsaved work may be lost. Use Safe To Kill only when you recognize the app and want it closed.\n",
-    "• If a process ignores the polite signal, it may remain running; Sparky Monitor does not force-kill (SIGKILL) to avoid data loss.\n",
+    "• If a process ignores the polite signal, it may remain running; Ward's System Monitor does not force-kill (SIGKILL) to avoid data loss.\n",
     "• If no CPU sensor is found, the widget shows another sensor with its name in parentheses, such as Temperature (nvme). It shows N/A if there is no readable sensor.\n"
 );
 
@@ -160,7 +162,7 @@ pub fn create_widget(app: &Application) -> AppState {
 
     let window = ApplicationWindow::builder()
         .application(app)
-        .title("Sparky Monitor")
+        .title("Ward's System Monitor")
         .default_width(245)
         .default_height(130)
         .decorated(false)
@@ -761,6 +763,7 @@ struct ProcessInfo {
     pid: u32,
     name: String,
     process_type: Option<String>,
+    in_browser: bool,
     description: String,
     cmd_hint: Option<String>,
     owner: String,
@@ -823,7 +826,7 @@ fn open_processes(state: &AppState) {
     }
 
     let win = Window::builder()
-        .title("Sparky Monitor — Processes")
+        .title("Ward's System Monitor — Processes")
         .default_width(900)
         .default_height(650)
         .resizable(true)
@@ -852,8 +855,8 @@ fn open_processes(state: &AppState) {
          Every app and background service on your computer is a \"process\". \
          This list shows all of them, with the ones using the most memory first. The rows stay in place while your mouse pointer is over the list.\n\
          Each row includes the PID, owner, and a plain-English description under the process name. \
-         Browser sub-processes show their role in parentheses, e.g. chrome (renderer) or firefox (content #42), \
-         with a reminder to check your browser's own task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before closing them. \
+         Browser sub-processes show their role in parentheses, e.g. chrome (renderer) or Isolated Web Co (content #42), \
+         and their PID is underlined: click it to open your browser's own list of tabs, where you can see which tab has that PID before you close it. \
          Hover over any column title or row for more details. \
          This view is read-only except for the Safe To Kill buttons, so you can explore safely.",
     ));
@@ -928,7 +931,7 @@ fn open_processes(state: &AppState) {
     col_action.set_halign(Align::End);
     col_action.set_xalign(1.0);
     col_action.set_tooltip_text(Some(
-        "\"Safe To Kill\" means this process belongs to you and is not a critical system or desktop process. Click it to politely ask the process to close. \"Don't Kill\" means Sparky Monitor will not touch it, to protect your system.",
+        "\"Safe To Kill\" means this process belongs to you and is not a critical system or desktop process. Click it to politely ask the process to close. \"Don't Kill\" means Ward's System Monitor will not touch it, to protect your system.",
     ));
 
     header.append(&col_proc);
@@ -1032,6 +1035,21 @@ fn build_process_row(list: &ListBox, status: &Label, asked: &AskedToClose) -> Pr
     button.set_valign(Align::Center);
     button.set_sensitive(false);
 
+    {
+        let status = status.clone();
+        let list = list.downgrade();
+        let row = row.downgrade();
+        desc_label.connect_activate_link(move |_, pid| {
+            if let (Some(list), Some(row)) = (list.upgrade(), row.upgrade()) {
+                list.select_row(Some(&row));
+            }
+            if let Ok(pid) = pid.parse() {
+                find_in_browser(pid, &status);
+            }
+            glib::Propagation::Stop
+        });
+    }
+
     let data = Rc::new(RefCell::new(RowData {
         pid: None,
         name: String::new(),
@@ -1112,6 +1130,52 @@ fn build_process_row(list: &ListBox, status: &Label, asked: &AskedToClose) -> Pr
         button,
         data,
     }
+}
+
+/// Opens the browser's own list of tabs, so the user can see which tab a
+/// process belongs to. Linux doesn't know, so we can't open the tab itself.
+fn find_in_browser(pid: u32, status: &Label) {
+    let Some(browser) = browser::browser_of(pid) else {
+        status.set_text(&format!("PID {pid} has already closed."));
+        return;
+    };
+    let steps = match browser.family {
+        Family::Firefox => format!(
+            "Press Ctrl+F and type {pid} to find its line. Double-click a tab name below that line to open the tab."
+        ),
+        Family::Chrome => format!(
+            "If the lines jump around, click the Process ID heading once. Then find {pid} in that column (if it isn't there, click All tasks) and double-click its line to open the tab."
+        ),
+    };
+    status.set_text(&format!("Opening your browser's list of tabs for PID {pid}…"));
+
+    let status = status.clone();
+    glib::spawn_future_local(async move {
+        let opened = run_in_background(move || {
+            browser::open_task_manager(browser).map_err(|e| e.to_string())
+        })
+        .await;
+        let (title, text) = match opened {
+            Ok(()) => (format!("Look for PID {pid}"), steps),
+            Err(problem) => {
+                let menu = match browser.family {
+                    Family::Firefox => "Type about:processes in the browser's address bar and press Enter",
+                    Family::Chrome => "Click the browser's menu button, then More tools, then Task Manager",
+                };
+                (
+                    "Could not open the list of tabs".to_string(),
+                    format!("There was a problem: {problem}. {menu}. {steps}"),
+                )
+            }
+        };
+        status.set_text(&format!("{title}. {text}"));
+        // The browser may now cover this window, so say it on top as well.
+        let note = gio::Notification::new(&title);
+        note.set_body(Some(&text));
+        if let Some(app) = gio::Application::default() {
+            app.send_notification(Some("find-pid"), &note);
+        }
+    });
 }
 
 /// Asks the user to confirm before a program is closed. Cancel is the default.
@@ -1280,10 +1344,23 @@ fn show_process(pr: &ProcessRow, p: &ProcessInfo, terminating: bool) {
     };
     pr.name.set_text(&display_name);
     // The description comes last because long ones are cut off at the end.
-    pr.desc.set_text(&format!(
-        "PID {} · {} · {}",
-        p.pid, p.owner, p.description
-    ));
+    let pid = if p.in_browser {
+        format!(
+            "<a href=\"{0}\" title=\"Open your browser's list of tabs, to see which tab this is\">PID {0}</a>",
+            p.pid
+        )
+    } else {
+        format!("PID {}", p.pid)
+    };
+    let desc = format!(
+        "{pid} · {} · {}",
+        p.owner,
+        glib::markup_escape_text(&p.description)
+    );
+    // Setting it again would lose a click that is under way.
+    if pr.desc.label() != desc {
+        pr.desc.set_markup(&desc);
+    }
 
     let mem_text = format_kb(p.rss_kb);
     pr.mem.set_text(&mem_text);
@@ -1312,7 +1389,7 @@ fn show_process(pr: &ProcessRow, p: &ProcessInfo, terminating: bool) {
     let (type_line, browser_warning) = match &p.process_type {
         Some(t) => (
             format!("Type: {t} (browser sub-process)\n"),
-            "\nWarning: Linux does not expose which tab belongs to this process. Check your browser's task manager (Shift+Esc in Chrome/Brave, about:processes in Firefox) before killing it.\n",
+            "\nWarning: Linux does not expose which tab belongs to this process. Click the underlined PID to look it up in your browser before killing it.\n",
         ),
         None => (String::new(), ""),
     };
@@ -1390,7 +1467,8 @@ fn read_processes() -> Vec<ProcessInfo> {
                 && !is_critical_process(&comm)
                 && matches!(state, 'R' | 'S' | 'T' | 't');
 
-            let process_type = read_process_type(pid, &comm);
+            let browser = browser::browser_of(pid);
+            let process_type = read_process_type(pid, browser);
             let cmd_hint = read_cmdline_hint(pid);
             let owner = read_owner_label(uid, own_uid);
             let description = describe_process(&comm, process_type.as_deref(), cmd_hint.as_deref());
@@ -1399,6 +1477,7 @@ fn read_processes() -> Vec<ProcessInfo> {
                 pid,
                 name: comm,
                 process_type,
+                in_browser: browser.is_some(),
                 description,
                 cmd_hint,
                 owner,
@@ -1487,69 +1566,30 @@ fn read_cmdline_hint(pid: u32) -> Option<String> {
     })
 }
 
-fn read_process_type(pid: u32, comm: &str) -> Option<String> {
-    let comm_lower = comm.to_lowercase();
-    let is_browser = ["chrome", "chromium", "brave", "edge", "vivaldi", "opera", "firefox"]
-        .iter()
-        .any(|b| comm_lower.starts_with(b));
-    if !is_browser {
-        return None;
+fn read_process_type(pid: u32, browser: Option<Browser>) -> Option<String> {
+    let browser = browser?;
+    if browser.main_pid == pid {
+        return Some("main".to_string());
     }
 
-    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let cmdline = String::from_utf8_lossy(&raw);
-    let args: Vec<&str> = cmdline.split('\0').filter(|s| !s.is_empty()).collect();
-    if args.is_empty() {
-        return None;
-    }
-
+    let args = browser::read_args(pid)?;
     for arg in &args {
         if let Some(t) = arg.strip_prefix("--type=") {
             let label = match t {
-                "renderer" => "renderer",
                 "gpu-process" => "GPU",
-                "utility" => "utility",
-                "zygote" => "zygote",
                 "zygote-crashed" => "zygote crashed",
                 "ppapi" => "plugin",
-                "extension" => "extension",
-                "service" => "service",
                 other => other,
             };
             return Some(label.to_string());
         }
     }
 
-    if args.iter().any(|a| *a == "-contentproc") {
-        for i in 0..args.len().saturating_sub(1) {
-            if args[i] == "-childID" {
-                return Some(format!("content #{}", args[i + 1]));
-            }
-        }
-        return Some("content".to_string());
-    }
-
-    let exe_basename = args[0].rsplit('/').next().unwrap_or("");
-    let exact_browsers = [
-        "chrome",
-        "chromium",
-        "chromium-browser",
-        "brave",
-        "brave-browser",
-        "edge",
-        "microsoft-edge",
-        "vivaldi",
-        "vivaldi-stable",
-        "opera",
-        "firefox",
-        "firefox-esr",
-        "firefox-bin",
-    ];
-    if exact_browsers.iter().any(|b| exe_basename == *b) {
-        return Some("main".to_string());
-    }
-
-    None
+    let child_id = args.iter().skip_while(|a| *a != "-childID").nth(1);
+    Some(match child_id {
+        Some(id) => format!("content #{id}"),
+        None => "content".to_string(),
+    })
 }
 
 fn read_proc_status(pid: u32) -> (u64, Option<u32>) {
@@ -1599,7 +1639,7 @@ fn ancestor_pids(self_pid: u32) -> HashSet<u32> {
     set
 }
 
-fn read_ppid(pid: u32) -> Option<u32> {
+pub fn read_ppid(pid: u32) -> Option<u32> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let close_paren = stat.rfind(')')?;
     let rest = stat.get(close_paren + 2..)?;
@@ -1758,7 +1798,7 @@ fn open_settings(state: &AppState) {
     }
 
     let win = Window::builder()
-        .title("Sparky Monitor Settings")
+        .title("Ward's System Monitor Settings")
         .default_width(320)
         .resizable(false)
         .build();
@@ -1888,7 +1928,7 @@ fn open_update(state: &AppState) {
     }
 
     let win = Window::builder()
-        .title("Sparky Monitor Update")
+        .title("Ward's System Monitor Update")
         .default_width(380)
         .resizable(false)
         .build();
@@ -2012,7 +2052,7 @@ fn open_update(state: &AppState) {
                         action.set_label("Restart Now");
                         close.set_label("Later");
                         message.set_text(&format!(
-                            "Version {version} is installed. Restart Sparky Monitor to use it."
+                            "Version {version} is installed. Restart Ward's System Monitor to use it."
                         ));
                     }
                     Err(problem) => {
@@ -2034,7 +2074,7 @@ async fn run_in_background<T: Send + 'static>(
 ) -> Result<T, String> {
     gtk4::gio::spawn_blocking(work)
         .await
-        .unwrap_or_else(|_| Err("Something went wrong in Sparky Monitor.".to_string()))
+        .unwrap_or_else(|_| Err("Something went wrong in Ward's System Monitor.".to_string()))
 }
 
 fn color_row<F>(label: &str, initial_hex: &str, on_change: F) -> GtkBox
@@ -2073,6 +2113,7 @@ fn apply_colors(
          popover.sparky, popover.sparky box {{ background-color: {bg}; color: {fg}; }}\n\
          window.sparky label, popover.sparky label {{ color: {fg}; font-size: {fs}pt; }}\n\
          window.sparky label.proc-desc {{ color: {fg}; opacity: 0.78; font-size: {desc_fs}pt; }}\n\
+         window.sparky label.proc-desc link {{ color: {fg}; text-decoration: underline; }}\n\
          window.sparky.help label {{ font-size: {hfs}pt; }}\n\
          window.sparky tooltip {{ background-color: {bg}; color: {fg}; border: 1px solid {fg}; }}\n\
          window.sparky list, window.sparky list > row,\n\
@@ -2144,7 +2185,9 @@ fn setup_tray(state: AppState) {
     if let Ok(tray) = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_icon(icon)
-        .with_tooltip("Sparky Monitor")
+        // XFCE shows no tooltip without a title, and the title is also used as
+        // the tooltip's heading.
+        .with_title("Ward's System Monitor")
         .build()
     {
         Box::leak(Box::new(tray));
@@ -2242,7 +2285,7 @@ fn build_tray_icon() -> Result<Icon, tray_icon::BadIcon> {
 
 fn show_help(state: &AppState) {
     let win = Window::builder()
-        .title("Sparky Monitor — Help")
+        .title("Ward's System Monitor — Help")
         .default_width(760)
         .default_height(600)
         .resizable(true)
@@ -2291,7 +2334,7 @@ fn open_donate_page() {
 fn show_about(window: &ApplicationWindow) {
     let about = AboutDialog::builder()
         .modal(true)
-        .program_name("Sparky Monitor")
+        .program_name("Ward's System Monitor")
         .version(env!("CARGO_PKG_VERSION"))
         .comments("A small desktop system monitor showing CPU, RAM, and temperature.")
         .website("https://github.com/Triqstr/sparky-monitor")

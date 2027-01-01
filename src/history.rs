@@ -159,7 +159,7 @@ pub struct HistoryView {
 impl HistoryView {
     pub fn new(history: Rc<RefCell<History>>, settings: Rc<RefCell<Settings>>) -> Rc<Self> {
         let window = Window::builder()
-            .title("Sparky Monitor — History")
+            .title("Ward's System Monitor — History")
             .default_width(560)
             .default_height(520)
             .build();

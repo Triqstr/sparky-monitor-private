@@ -79,7 +79,7 @@ impl Settings {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             if let Err(err) = fs::create_dir_all(parent) {
-                eprintln!("Sparky Monitor: failed to create config dir: {err}");
+                eprintln!("Ward's System Monitor: failed to create config dir: {err}");
                 return;
             }
         }
@@ -95,7 +95,7 @@ impl Settings {
             contents.push_str(&format!("position={x},{y}\n"));
         }
         if let Err(err) = fs::write(&path, contents) {
-            eprintln!("Sparky Monitor: failed to write settings: {err}");
+            eprintln!("Ward's System Monitor: failed to write settings: {err}");
         }
     }
 }
