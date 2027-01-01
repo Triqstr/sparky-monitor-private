@@ -210,7 +210,7 @@ pub fn restart_if_requested() {
     if RESTART.load(Ordering::Relaxed) {
         // This only returns if the new app could not be started.
         let err = Command::new(INSTALLED_APP).exec();
-        eprintln!("Sparky Monitor: could not restart: {err}");
+        eprintln!("Ward's System Monitor: could not restart: {err}");
     }
 }
 

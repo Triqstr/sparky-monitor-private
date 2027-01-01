@@ -1,3 +1,4 @@
+mod browser;
 mod history;
 mod monitor;
 mod placement;
